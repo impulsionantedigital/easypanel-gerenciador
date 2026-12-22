@@ -447,3 +447,59 @@ func TestListJobsLimitsAndTo(t *testing.T) {
 		t.Fatalf("to filter: %d", len(got))
 	}
 }
+
+func TestRequeueUnacked(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	mk := func(conn string) Job {
+		j, err := s.CreateJob(Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: conn, Database: "d", CreatedAt: t0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	old, acked, fresh := mk("c1"), mk("c2"), mk("c3")
+	for i, at := range []time.Time{t0, t0, t0.Add(10 * time.Minute)} {
+		if _, err := s.ClaimNextJob(a.ID, at); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if err := s.StartJob(a.ID, acked.ID, t0.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.RequeueUnacked(t0.Add(2*time.Minute), t0.Add(11*time.Minute))
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	g, _ := s.GetJob(old.ID)
+	if g.Status != StatusPending || g.StartedAt != nil || g.LastActivity != nil {
+		t.Fatalf("%+v", g)
+	}
+	for _, id := range []int64{acked.ID, fresh.ID} {
+		if g, _ := s.GetJob(id); g.Status != StatusRunning {
+			t.Fatalf("job %d: %s", id, g.Status)
+		}
+	}
+	// finish without start still works for an unacked running job
+	if err := s.FinishJob(a.ID, fresh.ID, protocol.JobFinish{Status: protocol.StatusFailed, Error: "x"}, t0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRevokeFailsPendingAndBlocksClaim(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	j, _ := s.CreateJob(Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: "c", Database: "d", CreatedAt: t0})
+	if err := s.RevokeAgentAt(a.ID, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := s.GetJob(j.ID)
+	if g.Status != StatusFailed || g.Error != "agente revogado" || g.FinishedAt == nil {
+		t.Fatalf("%+v", g)
+	}
+	// a job inserted after revocation is never claimed
+	s.CreateJob(Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: "c", Database: "d", CreatedAt: t0})
+	if c, err := s.ClaimNextJob(a.ID, t0); err != nil || c != nil {
+		t.Fatalf("%v %v", c, err)
+	}
+}

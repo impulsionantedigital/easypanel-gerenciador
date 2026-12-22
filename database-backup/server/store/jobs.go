@@ -135,6 +135,7 @@ func (s *Store) GetJob(id int64) (Job, error) {
 func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
 	row := s.db.QueryRow(`UPDATE jobs SET status = 'running', started_at = ?1, last_activity = ?1
 		WHERE id = (SELECT p.id FROM jobs p WHERE p.agent_id = ?2 AND p.status = 'pending'
+			AND EXISTS (SELECT 1 FROM agents a WHERE a.id = p.agent_id AND a.revoked = 0)
 			AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.agent_id = p.agent_id AND r.connection = p.connection AND r.status = 'running')
 			ORDER BY p.created_at, p.id LIMIT 1)
 		RETURNING `+jobCols, ms(now), agentID)
@@ -150,11 +151,23 @@ func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
 
 // StartJob refreshes last_activity of a running job owned by agentID.
 func (s *Store) StartJob(agentID, id int64, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE jobs SET last_activity = ? WHERE id = ? AND agent_id = ? AND status = 'running'`, ms(now), id, agentID)
+	res, err := s.db.Exec(`UPDATE jobs SET last_activity = ?, acked = 1 WHERE id = ? AND agent_id = ? AND status = 'running'`, ms(now), id, agentID)
 	if err != nil {
 		return err
 	}
 	return s.runningResult(res, agentID, id)
+}
+
+// RequeueUnacked returns running jobs that were claimed before claimedBefore
+// and never acknowledged via StartJob to pending (the claim response was lost).
+func (s *Store) RequeueUnacked(claimedBefore, now time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'pending', started_at = NULL, last_activity = NULL
+		WHERE status = 'running' AND acked = 0 AND started_at < ?`, ms(claimedBefore))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 // runningResult maps a zero-row update to ErrNotFound (missing or another

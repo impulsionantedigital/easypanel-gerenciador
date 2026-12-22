@@ -138,6 +138,9 @@ func (a *agentAPI) nextJob(w http.ResponseWriter, r *http.Request) {
 	tick := time.NewTicker(a.PollInterval)
 	defer tick.Stop()
 	for {
+		if r.Context().Err() != nil {
+			return
+		}
 		j, err := a.Store.ClaimNextJob(ag.ID, a.Now())
 		if err != nil {
 			storeErr(w, "claim", err)
@@ -166,7 +169,6 @@ func (a *agentAPI) startJob(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxDefaultBody)
 	if err := a.Store.StartJob(agentFrom(r.Context()).ID, id, a.Now()); err != nil {
 		storeErr(w, "start", err)
 		return
@@ -208,7 +210,14 @@ func (a *agentAPI) finishJob(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			slog.Error("agent api: reread finished job", "job", id, "err", err)
 		} else {
-			a.OnJobFinished(j)
+			go func() {
+				defer func() {
+					if p := recover(); p != nil {
+						slog.Error("agent api: OnJobFinished panic", "job", id, "panic", p)
+					}
+				}()
+				a.OnJobFinished(j)
+			}()
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)

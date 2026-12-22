@@ -79,9 +79,24 @@ func (s *Store) ListAgents() ([]Agent, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) RevokeAgent(id int64) error {
-	res, err := s.db.Exec(`UPDATE agents SET revoked = 1 WHERE id = ?`, id)
-	return affectedOrNotFound(res, err)
+func (s *Store) RevokeAgent(id int64) error { return s.RevokeAgentAt(id, time.Now()) }
+
+// RevokeAgentAt revokes the agent and fails its pending jobs.
+func (s *Store) RevokeAgentAt(id int64, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE agents SET revoked = 1 WHERE id = ?`, id)
+	if err := affectedOrNotFound(res, err); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status = 'failed', error = 'agente revogado', finished_at = ?
+		WHERE agent_id = ? AND status = 'pending'`, ms(now), id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TouchAgent records a heartbeat: last_seen is set to the current time.

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ type env struct {
 	srv      *httptest.Server
 	mu       sync.Mutex
 	finished []store.Job
+	done     chan struct{}
 }
 
 func newEnv(t *testing.T, longPoll time.Duration) *env {
@@ -31,7 +33,7 @@ func newEnv(t *testing.T, longPoll time.Duration) *env {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	e := &env{st: st}
+	e := &env{st: st, done: make(chan struct{}, 8)}
 	h := NewRouter(Deps{
 		Store: st, Now: func() time.Time { return t0 },
 		LongPoll: longPoll, PollInterval: 10 * time.Millisecond,
@@ -39,6 +41,7 @@ func newEnv(t *testing.T, longPoll time.Duration) *env {
 			e.mu.Lock()
 			e.finished = append(e.finished, j)
 			e.mu.Unlock()
+			e.done <- struct{}{}
 		},
 	})
 	e.srv = httptest.NewServer(h)
@@ -111,6 +114,7 @@ func TestAgentAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 	want(t, e.do(t, "GET", "/api/agent/jobs/next", tok, ""), 401)
+	want(t, e.do(t, "POST", "/api/agent/heartbeat", tok, `{}`), 401)
 }
 
 func TestHeartbeat(t *testing.T) {
@@ -144,6 +148,8 @@ func TestJobOwnership(t *testing.T) {
 	want(t, e.do(t, "POST", p+"/finish", tb, `{"status":"success"}`), 404)
 	want(t, e.do(t, "POST", p+"/start", tb, ``), 404)
 	want(t, e.do(t, "POST", p+"/log", tb, `{"text":"x"}`), 404)
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if len(e.finished) != 0 {
 		t.Fatal("OnJobFinished called for foreign job")
 	}
@@ -160,7 +166,11 @@ func TestNextJobLongPoll(t *testing.T) {
 	a, tok = e.agent(t, "a")
 	go func() {
 		time.Sleep(100 * time.Millisecond)
-		e.job(t, a.ID, "c")
+		_, err := e.st.CreateJob(store.Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: "c", Database: "db",
+			S3Key: "k/c", Meta: map[string]string{"a": "b"}, CreatedAt: t0})
+		if err != nil {
+			t.Error(err)
+		}
 	}()
 	start := time.Now()
 	resp := e.do(t, "GET", "/api/agent/jobs/next", tok, "")
@@ -207,6 +217,12 @@ func TestLifecycleAndErrors(t *testing.T) {
 	want(t, e.do(t, "POST", "/api/agent/jobs/999/start", tok, ""), 404)
 	want(t, e.do(t, "POST", "/api/agent/jobs/abc/start", tok, ""), 400)
 
+	select {
+	case <-e.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnJobFinished not called")
+	}
+	time.Sleep(20 * time.Millisecond)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if len(e.finished) != 1 {
@@ -233,4 +249,47 @@ func TestBodyLimits(t *testing.T) {
 	want(t, e.do(t, "POST", p+"/finish", tok, `{"status":"failed","error":"`+strings.Repeat("a", 64<<10)+`"}`), 413)
 	hb := `{"agent_version":"` + strings.Repeat("a", 1<<20) + `"}`
 	want(t, e.do(t, "POST", "/api/agent/heartbeat", tok, hb), 413)
+}
+
+func TestCancelledRequestClaimsNothing(t *testing.T) {
+	e := newEnv(t, 5*time.Second)
+	a, tok := e.agent(t, "a")
+	e.job(t, a.ID, "c")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", e.srv.URL+"/api/agent/jobs/next", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+	}
+	time.Sleep(100 * time.Millisecond)
+	// call the handler directly with a cancelled ctx too
+	rec := httptest.NewRecorder()
+	r2 := httptest.NewRequest("GET", "/api/agent/jobs/next", nil).WithContext(ctx)
+	r2.Header.Set("Authorization", "Bearer "+tok)
+	NewRouter(Deps{Store: e.st}).ServeHTTP(rec, r2)
+	if rec.Body.Len() != 0 {
+		t.Fatalf("wrote %q", rec.Body.String())
+	}
+	resp := e.do(t, "GET", "/api/agent/jobs/next", tok, "")
+	want(t, resp, 200)
+}
+
+func TestRevokeDuringLongPoll(t *testing.T) {
+	e := newEnv(t, 400*time.Millisecond)
+	a, tok := e.agent(t, "a")
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		if err := e.st.RevokeAgent(a.ID); err != nil {
+			t.Error(err)
+		}
+		e.st.CreateJob(store.Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: "c", Database: "db", CreatedAt: t0})
+	}()
+	want(t, e.do(t, "GET", "/api/agent/jobs/next", tok, ""), 204)
+	jobs, _ := e.st.ListJobs(store.JobFilter{})
+	for _, j := range jobs {
+		if j.Status == store.StatusRunning {
+			t.Fatal("job claimed after revoke")
+		}
+	}
 }
