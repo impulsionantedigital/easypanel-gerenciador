@@ -48,7 +48,7 @@ export default function History() {
     agent_id: f.agent_id ? Number(f.agent_id) : undefined,
     target_id: f.target_id ? Number(f.target_id) : undefined,
     status: f.status, kind: f.kind,
-    from: f.from ? new Date(f.from).toISOString() : undefined,
+    from: f.from ? new Date(f.from + 'T00:00:00').toISOString() : undefined,
     to: f.to ? new Date(f.to + 'T23:59:59').toISOString() : undefined,
     limit: PAGE + 1, offset: page * PAGE,
   }
@@ -57,6 +57,7 @@ export default function History() {
   const hasNext = (jobs.data?.length ?? 0) > PAGE
 
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => { setF({ ...f, [k]: e.target.value }); setPage(0) }
+  const ready = !!agents.data && !!targets.data
   const restorable = (j: Job) => j.kind === 'backup' && j.status === 'success' && !j.deleted_at && !!j.sha256
 
   return (
@@ -78,6 +79,7 @@ export default function History() {
               <option key={t.id} value={t.id}>{t.agent_name} / {t.connection} / {t.database}</option>
             ))}
           </select>
+          <p className="mt-1 text-xs text-slate-400">Restaurações não entram neste filtro.</p>
         </div>
         <div>
           <label className="label" htmlFor="h-st">Status</label>
@@ -107,7 +109,7 @@ export default function History() {
         <span className="space-x-1">
           <button className="btn" onClick={() => setLogId(j.id)}>Log</button>
           {restorable(j) && <a className="btn" href={downloadUrl(j.id)}>Baixar</a>}
-          {restorable(j) && <button className="btn" onClick={() => setRestoring(j)}>Restaurar</button>}
+          {restorable(j) && <button className="btn" disabled={!ready} onClick={() => setRestoring(j)}>Restaurar</button>}
         </span>
       )} />
       <div className="flex items-center justify-between text-sm">

@@ -120,7 +120,7 @@ func run() error {
 	hooks := newHooks(context.Background(), sch.ApplyRetention)
 	handler := api.NewRouter(api.Deps{
 		Store: st, Admin: admin, Scheduler: sch, S3: s3, Web: web.FS,
-		PublicURL: os.Getenv("PUBLIC_URL"), Hooks: &hooks.wg,
+		PublicURL: os.Getenv("PUBLIC_URL"), TZName: loc.String(), Hooks: &hooks.wg,
 		OnJobFinished: hooks.onFinished,
 	})
 	// baseCtx is the parent of every request context: cancelling it at shutdown

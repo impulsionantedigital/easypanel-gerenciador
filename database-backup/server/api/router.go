@@ -24,6 +24,7 @@ type Deps struct {
 	S3            ObjectPresigner
 	Web           fs.FS  // built SPA; may be nil
 	PublicURL     string // optional; used for CENTRAL_URL in the agent env block
+	TZName        string // IANA name of the scheduling timezone, exposed by /api/me; default UTC
 	Now           func() time.Time
 	OnJobFinished func(store.Job) // may be nil
 	Hooks         *sync.WaitGroup // optional: tracks in-flight OnJobFinished calls
@@ -32,6 +33,9 @@ type Deps struct {
 }
 
 func (d *Deps) defaults() {
+	if d.TZName == "" {
+		d.TZName = "UTC"
+	}
 	if d.Now == nil {
 		d.Now = time.Now
 	}

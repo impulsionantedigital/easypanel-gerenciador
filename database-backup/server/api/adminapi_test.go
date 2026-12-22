@@ -784,3 +784,12 @@ func TestSPAMissingIndexReturns503(t *testing.T) {
 		t.Fatalf("got %d %q", resp.StatusCode, b)
 	}
 }
+
+func TestMeReportsTimezone(t *testing.T) {
+	e := newAdminEnv(t)
+	e.login(t)
+	b := e.a(t, "GET", "/api/me", "", 200)
+	if !strings.Contains(string(b), `"tz":"UTC"`) || !strings.Contains(string(b), `"user":"admin"`) {
+		t.Fatalf("me: %s", b)
+	}
+}

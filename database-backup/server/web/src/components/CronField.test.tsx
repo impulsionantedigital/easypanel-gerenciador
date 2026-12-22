@@ -23,6 +23,23 @@ describe('CronField', () => {
     render(<CronField value="" onChange={onChange} />)
     await userEvent.type(screen.getByLabelText('Expressão cron'), '30 4 * * *')
     expect(onChange).toHaveBeenLastCalledWith('30 4 * * *')
-    expect(screen.getByText(/Próximas:/)).toBeInTheDocument()
+    expect(screen.getByText(/Próximas/)).toBeInTheDocument()
+  })
+
+  it('empty custom value is invalid', async () => {
+    const onChange = vi.fn()
+    const onValidity = vi.fn()
+    render(<CronField value="" onChange={onChange} onValidity={onValidity} />)
+    const input = screen.getByLabelText('Expressão cron')
+    await userEvent.type(input, '5')
+    await userEvent.clear(input)
+    expect(screen.getByRole('alert')).toBeInTheDocument()
+    expect(onValidity).toHaveBeenLastCalledWith(false)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('labels the preview with the server timezone', () => {
+    render(<CronField value="0 2 * * *" onChange={() => {}} tz="America/Sao_Paulo" />)
+    expect(screen.getByText(/fuso do servidor: America\/Sao_Paulo/)).toBeInTheDocument()
   })
 })

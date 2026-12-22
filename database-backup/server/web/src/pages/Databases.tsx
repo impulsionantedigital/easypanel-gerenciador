@@ -6,7 +6,7 @@ import { errMsg, useToast } from '../components/ui'
 import { keyPreview } from '../lib'
 import type { Agent, Target } from '../types'
 
-function TargetRow({ t }: { t: Target }) {
+function TargetRow({ t, tz }: { t: Target; tz?: string }) {
   const qc = useQueryClient()
   const toast = useToast()
   const [enabled, setEnabled] = useState(t.enabled)
@@ -14,6 +14,7 @@ function TargetRow({ t }: { t: Target }) {
   const [cronOk, setCronOk] = useState(true)
   const [folder, setFolder] = useState(t.folder_tpl)
   const [retention, setRetention] = useState(t.retention)
+  const retOk = Number.isInteger(retention) && retention >= 1 && retention <= 1000
   const dirty = enabled !== t.enabled || cron !== t.cron || folder !== t.folder_tpl || retention !== t.retention
 
   const save = useMutation({
@@ -42,7 +43,7 @@ function TargetRow({ t }: { t: Target }) {
       </div>
       <div className="lg:col-span-3">
         <span className="label">Agendamento</span>
-        <CronField value={cron} onChange={setCron} onValidity={setCronOk} />
+        <CronField value={cron} onChange={setCron} onValidity={setCronOk} tz={tz} />
       </div>
       <div className="lg:col-span-4">
         <label className="label" htmlFor={`f${t.id}`}>Pasta de destino</label>
@@ -51,17 +52,18 @@ function TargetRow({ t }: { t: Target }) {
       </div>
       <div className="lg:col-span-1">
         <label className="label" htmlFor={`r${t.id}`}>Retenção</label>
-        <input id={`r${t.id}`} type="number" min={1} max={1000} className="input" value={retention} onChange={(e) => setRetention(Number(e.target.value))} />
+        <input id={`r${t.id}`} type="number" min={1} max={1000} className="input" value={retention} onChange={(e) => setRetention(Number(e.target.value))} aria-invalid={!retOk} />
+        {!retOk && <p role="alert" className="mt-1 text-xs text-red-600">Entre 1 e 1000</p>}
       </div>
       <div className="flex flex-col gap-1 lg:col-span-2">
-        <button className="btn btn-primary" disabled={!dirty || !cronOk || save.isPending} onClick={() => save.mutate()}>Salvar</button>
+        <button className="btn btn-primary" disabled={!dirty || !cronOk || !retOk || save.isPending} onClick={() => save.mutate()}>Salvar</button>
         <button className="btn" disabled={run.isPending || t.missing} onClick={() => run.mutate()}>Backup agora</button>
       </div>
     </div>
   )
 }
 
-function ServerTree({ agent, targets }: { agent: Agent; targets: Target[] }) {
+function ServerTree({ agent, targets, tz }: { agent: Agent; targets: Target[]; tz?: string }) {
   const names = new Set([...agent.connections.map((c) => c.name), ...targets.map((t) => t.connection)])
   return (
     <section className="card overflow-hidden">
@@ -77,7 +79,7 @@ function ServerTree({ agent, targets }: { agent: Agent; targets: Target[] }) {
               {conn?.error && <span className="text-red-600">Erro de conexão: {conn.error}</span>}
               {!conn && <span className="text-amber-700">conexão não encontrada</span>}
             </div>
-            {ts.map((t) => <TargetRow key={t.id} t={t} />)}
+            {ts.map((t) => <TargetRow key={t.id} t={t} tz={tz} />)}
           </div>
         )
       })}
@@ -88,6 +90,7 @@ function ServerTree({ agent, targets }: { agent: Agent; targets: Target[] }) {
 export default function Databases() {
   const agents = useQuery({ queryKey: ['agents'], queryFn: api.agents })
   const targets = useQuery({ queryKey: ['targets'], queryFn: api.targets })
+  const me = useQuery({ queryKey: ['me'], queryFn: api.me })
   if (agents.isLoading || targets.isLoading) return <p className="text-slate-500">Carregando…</p>
   const err = agents.error ?? targets.error
   if (err) return <p className="text-red-600">{err.message}</p>
@@ -95,8 +98,7 @@ export default function Databases() {
   return (
     <div className="space-y-4">
       <h1 className="text-xl font-semibold">Bancos</h1>
-      <p className="text-xs text-slate-500">Previsões de execução usam o fuso horário do navegador; o servidor agenda no fuso configurado em TZ.</p>
-      {list.map((a) => <ServerTree key={a.id} agent={a} targets={(targets.data ?? []).filter((t) => t.agent_id === a.id)} />)}
+      {list.map((a) => <ServerTree key={a.id} agent={a} targets={(targets.data ?? []).filter((t) => t.agent_id === a.id)} tz={me.data?.tz} />)}
       {list.length === 0 && <p className="text-slate-400">Nenhum servidor ativo.</p>}
     </div>
   )

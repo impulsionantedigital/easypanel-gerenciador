@@ -1,5 +1,5 @@
 import type {
-  Agent, CreatedAgent, Dashboard, Job, JobFilter, RestoreRequest, Target, TargetUpdate, TargetUpdated,
+  Me, Agent, CreatedAgent, Dashboard, Job, JobFilter, RestoreRequest, Target, TargetUpdate, TargetUpdated,
 } from './types'
 
 export class ApiError extends Error {
@@ -56,7 +56,7 @@ export const downloadUrl = (jobId: number) => `/api/admin/jobs/${jobId}/download
 export const api = {
   login: (user: string, password: string) => request<{ user: string }>('POST', '/api/login', { user, password }),
   logout: () => request<void>('POST', '/api/logout', {}),
-  me: () => request<{ user: string }>('GET', '/api/me'),
+  me: () => request<Me>('GET', '/api/me'),
   agents: () => request<Agent[]>('GET', '/api/admin/agents'),
   createAgent: (name: string) => request<CreatedAgent>('POST', '/api/admin/agents', { name }),
   revokeAgent: (id: number) => request<void>('POST', `/api/admin/agents/${id}/revoke`, {}),

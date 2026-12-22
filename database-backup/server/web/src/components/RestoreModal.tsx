@@ -20,33 +20,28 @@ export default function RestoreModal({ job, dbType, agents, onClose, onDone }: P
     .map((a) => ({ agent: a, conns: a.connections.filter((c) => c.type === dbType && !c.error) }))
     .filter((o) => o.conns.length > 0)
 
-  const [agentId, setAgentId] = useState<number>(options[0]?.agent.id ?? 0)
-  const agentOpt = options.find((o) => o.agent.id === agentId)
-  const [connName, setConnName] = useState<string>(options[0]?.conns[0]?.name ?? '')
-  const conn = agentOpt?.conns.find((c) => c.name === connName)
-  const [dbSel, setDbSel] = useState<string>(conn?.databases.includes(job.database) ? job.database : NEW)
+  // Selections are overrides; effective values are derived so late-arriving agents work.
+  const [agentSel, setAgentSel] = useState<number | null>(null)
+  const [connSel, setConnSel] = useState<string | null>(null)
+  const [dbSelRaw, setDbSel] = useState<string | null>(null)
   const [newName, setNewName] = useState(job.database)
   const [confirm, setConfirm] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
+  const agentOpt = options.find((o) => o.agent.id === agentSel) ?? options[0]
+  const agentId = agentOpt?.agent.id ?? 0
+  const conn = agentOpt?.conns.find((c) => c.name === connSel) ?? agentOpt?.conns[0]
+  const connName = conn?.name ?? ''
+  const dbSel = dbSelRaw !== null && (dbSelRaw === NEW || conn?.databases.includes(dbSelRaw))
+    ? dbSelRaw
+    : conn?.databases.includes(job.database) ? job.database : NEW
+
   const database = dbSel === NEW ? newName : dbSel
   const ok = !!conn && database !== '' && confirm === database && !busy
 
-  const pickAgent = (id: number) => {
-    setAgentId(id)
-    const o = options.find((x) => x.agent.id === id)
-    const first = o?.conns[0]
-    setConnName(first?.name ?? '')
-    setDbSel(first?.databases.includes(job.database) ? job.database : NEW)
-    setConfirm('')
-  }
-  const pickConn = (name: string) => {
-    setConnName(name)
-    const c = agentOpt?.conns.find((x) => x.name === name)
-    setDbSel(c?.databases.includes(job.database) ? job.database : NEW)
-    setConfirm('')
-  }
+  const pickAgent = (id: number) => { setAgentSel(id); setConnSel(null); setDbSel(null); setConfirm('') }
+  const pickConn = (name: string) => { setConnSel(name); setDbSel(null); setConfirm('') }
 
   const submit = async () => {
     setBusy(true)

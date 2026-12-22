@@ -36,4 +36,27 @@ describe('RestoreModal', () => {
     expect(opts[0]).toContain('pg-main')
     expect(screen.queryByText(/srv-revogado/)).not.toBeInTheDocument()
   })
+
+  it('"Novo nome" path enables only on an exact match of the new name', async () => {
+    const j = { ...job, database: 'outra-base' } as Job
+    render(<RestoreModal job={j} dbType="postgres" agents={agents} onClose={() => {}} onDone={() => {}} />)
+    const btn = screen.getByRole('button', { name: 'Restaurar' })
+    const name = screen.getByLabelText('Novo nome do banco')
+    await userEvent.clear(name)
+    await userEvent.type(name, 'novo_db')
+    await userEvent.type(screen.getByLabelText(/Digite o nome do banco/), 'novo_d')
+    expect(btn).toBeDisabled()
+    await userEvent.type(screen.getByLabelText(/Digite o nome do banco/), 'b')
+    expect(btn).toBeEnabled()
+    await userEvent.type(name, 'x')
+    expect(btn).toBeDisabled()
+  })
+
+  it('reacts to agents arriving after mount', () => {
+    const { rerender } = render(<RestoreModal job={job} dbType="postgres" agents={[]} onClose={() => {}} onDone={() => {}} />)
+    expect(screen.queryByLabelText('Conexão')).not.toBeInTheDocument()
+    rerender(<RestoreModal job={job} dbType="postgres" agents={agents} onClose={() => {}} onDone={() => {}} />)
+    expect(screen.getByLabelText('Conexão')).toHaveValue('pg-main')
+    expect(screen.getByLabelText('Banco de destino')).toHaveValue('loja')
+  })
 })

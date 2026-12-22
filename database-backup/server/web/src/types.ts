@@ -104,3 +104,8 @@ export interface Dashboard {
   failures_24h: number
   upcoming: Upcoming[]
 }
+
+export interface Me {
+  user: string
+  tz: string
+}

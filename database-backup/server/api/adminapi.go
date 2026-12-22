@@ -200,7 +200,7 @@ func (a *adminAPI) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *adminAPI) me(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"user": a.Admin.User()})
+	writeJSON(w, http.StatusOK, map[string]string{"user": a.Admin.User(), "tz": a.TZName})
 }
 
 // ---- helpers ----

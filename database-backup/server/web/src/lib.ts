@@ -6,22 +6,27 @@ export function stamp(d: Date): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}`
 }
 
-const seg = (s: string) => s.replace(/[/\\]/g, '_')
-const fixSeg = (s: string) => (s === '' || s === '.' || s === '..' ? '_' : s)
+// Mirrors s3store.BuildBackupKeyWithSuffix (internal/s3store/keys.go).
+const sanitize = (v: string) => {
+  const r = v.replace(/[/\\]/g, '_')
+  return r === '' || r === '.' || r === '..' ? '_' : r
+}
 
-/** Mirrors the server's key construction; the random suffix is shown as xxxxxx. */
+/** The random suffix is shown as xxxxxx. */
 export function keyPreview(tpl: string, server: string, connection: string, database: string, at: Date = new Date()): string {
-  const t = tpl === '' ? '{servidor}/{conexao}' : tpl
-  const folder = t
-    .replace(/\{servidor\}/g, seg(server))
-    .replace(/\{conexao\}/g, seg(connection))
-    .replace(/\{banco\}/g, seg(database))
-  const segs = folder.split('/').map(fixSeg)
-  if (segs[0] === '_central') segs[0] = '__central'
-  return `${segs.join('/')}/${fixSeg(seg(database))}/${stamp(at)}-xxxxxx.sql.gz`
+  let t = tpl
+  if (t.replace(/^[/ ]+|[/ ]+$/g, '') === '') t = '{servidor}/{conexao}'
+  const folder = t.replace(/\{(servidor|conexao|banco)\}/g, (m) =>
+    sanitize(m === '{servidor}' ? server : m === '{conexao}' ? connection : database),
+  )
+  const parts = folder.split('/').filter((p) => p !== '').map(sanitize)
+  parts.push(sanitize(database), `${stamp(at)}-xxxxxx.sql.gz`)
+  if (parts[0] === '_central') parts[0] = '__central'
+  return parts.join('/')
 }
 
 export function cronError(expr: string): string | null {
+  if (expr.trim() === '') return 'Informe uma expressão cron'
   if (expr.trim().split(/\s+/).length !== 5) return 'Use 5 campos: minuto hora dia mês dia-da-semana'
   try {
     parser.parseExpression(expr)
@@ -31,16 +36,16 @@ export function cronError(expr: string): string | null {
   }
 }
 
-export function nextRuns(expr: string, n = 3, from: Date = new Date()): Date[] {
+export function nextRuns(expr: string, n = 3, from: Date = new Date(), tz?: string): Date[] {
   if (cronError(expr)) return []
-  const it = parser.parseExpression(expr, { currentDate: from })
+  const it = parser.parseExpression(expr, { currentDate: from, tz })
   return Array.from({ length: n }, () => it.next().toDate())
 }
 
-export function formatDate(iso: string | Date | null | undefined): string {
+export function formatDate(iso: string | Date | null | undefined, timeZone?: string): string {
   if (!iso) return '—'
   const d = typeof iso === 'string' ? new Date(iso) : iso
-  return new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'medium' }).format(d)
+  return new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'medium', timeZone }).format(d)
 }
 
 export function formatSize(bytes: number): string {

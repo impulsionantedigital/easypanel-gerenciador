@@ -13,9 +13,10 @@ interface Props {
   onChange: (cron: string) => void
   onValidity?: (ok: boolean) => void
   showPreview?: boolean
+  tz?: string
 }
 
-export default function CronField({ value, onChange, onValidity, showPreview = true }: Props) {
+export default function CronField({ value, onChange, onValidity, showPreview = true, tz }: Props) {
   const initial = CRON_PRESETS.find((p) => p.cron === value)
   const [mode, setMode] = useState<string>(initial ? initial.cron : CUSTOM)
   const [text, setText] = useState(value)
@@ -32,14 +33,14 @@ export default function CronField({ value, onChange, onValidity, showPreview = t
 
   const type = (v: string) => {
     setText(v)
-    const err = v.trim() === '' ? null : cronError(v)
+    const err = cronError(v)
     setError(err)
     onValidity?.(!err)
     if (!err) onChange(v.trim())
   }
 
   const current = mode === CUSTOM ? (error ? '' : text.trim()) : mode
-  const runs = showPreview && current ? nextRuns(current, 3) : []
+  const runs = showPreview && current ? nextRuns(current, 3, new Date(), tz) : []
 
   return (
     <div>
@@ -55,7 +56,7 @@ export default function CronField({ value, onChange, onValidity, showPreview = t
       {error && <p role="alert" className="mt-1 text-xs text-red-600">{error}</p>}
       {runs.length > 0 && (
         <p className="mt-1 text-xs text-slate-500">
-          Próximas: {runs.map((d) => formatDate(d)).join(' · ')}
+          Próximas{tz ? ` (fuso do servidor: ${tz})` : ''}: {runs.map((d) => formatDate(d, tz)).join(' · ')}
         </p>
       )}
     </div>
