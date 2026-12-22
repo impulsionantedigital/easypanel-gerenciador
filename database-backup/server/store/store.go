@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // pure Go driver, registers "sqlite"
@@ -16,6 +17,8 @@ var (
 	ErrNotFound = errors.New("store: not found")
 	// ErrConflict is returned when a state transition is not allowed.
 	ErrConflict = errors.New("store: conflict")
+	// ErrInvalid is returned for invalid input values.
+	ErrInvalid = errors.New("store: invalid")
 )
 
 const (
@@ -37,7 +40,8 @@ func Open(path string) (*Store, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
-	dsn := "file:" + path + "?" + q.Encode()
+	u := url.URL{Scheme: "file", Opaque: strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path), RawQuery: q.Encode()}
+	dsn := u.String()
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -100,6 +104,7 @@ CREATE TABLE jobs (
   deleted_at INTEGER
 );
 CREATE INDEX jobs_claim ON jobs (agent_id, status, id);
+CREATE INDEX jobs_created ON jobs (created_at);
 CREATE INDEX jobs_target ON jobs (target_id, status);
 `}
 

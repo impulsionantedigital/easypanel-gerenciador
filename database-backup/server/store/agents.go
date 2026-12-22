@@ -47,7 +47,10 @@ func (s *Store) CreateAgent(name string, tokenHash []byte) (Agent, error) {
 	if err != nil {
 		return Agent{}, err
 	}
-	id, _ := res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Agent{}, err
+	}
 	return s.GetAgent(id)
 }
 

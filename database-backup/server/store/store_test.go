@@ -2,11 +2,13 @@ package store
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
 )
@@ -204,7 +206,7 @@ func TestClaimSkipsBusyConnectionAndOrder(t *testing.T) {
 	if c, _ = s.ClaimNextJob(a.ID, t0); c != nil {
 		t.Fatalf("expected nil, got %+v", c)
 	}
-	if err := s.FinishJob(j1.ID, protocol.JobFinish{Status: protocol.StatusSuccess}, t0); err != nil {
+	if err := s.FinishJob(a.ID, j1.ID, protocol.JobFinish{Status: protocol.StatusSuccess}, t0); err != nil {
 		t.Fatal(err)
 	}
 	if c, _ = s.ClaimNextJob(a.ID, t0); c == nil || c.ID != j2.ID {
@@ -217,27 +219,27 @@ func TestFinishAndStart(t *testing.T) {
 	a := newAgent(t, s)
 	j := mkJob(t, s, a.ID, "pg", t0)
 	fin := protocol.JobFinish{Status: protocol.StatusSuccess, SizeBytes: 10, Sha256: "ab"}
-	if err := s.FinishJob(j.ID, fin, t0); !errors.Is(err, ErrConflict) {
+	if err := s.FinishJob(a.ID, j.ID, fin, t0); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending finish: %v", err)
 	}
-	if err := s.StartJob(j.ID, t0); !errors.Is(err, ErrConflict) {
+	if err := s.StartJob(a.ID, j.ID, t0); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending start: %v", err)
 	}
-	if err := s.FinishJob(555, fin, t0); !errors.Is(err, ErrNotFound) {
+	if err := s.FinishJob(a.ID, 555, fin, t0); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 	s.ClaimNextJob(a.ID, t0)
-	if err := s.StartJob(j.ID, t0.Add(time.Minute)); err != nil {
+	if err := s.StartJob(a.ID, j.ID, t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.FinishJob(j.ID, fin, t0.Add(2*time.Minute)); err != nil {
+	if err := s.FinishJob(a.ID, j.ID, fin, t0.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	g, _ := s.GetJob(j.ID)
 	if g.Status != StatusSuccess || g.SizeBytes != 10 || g.Sha256 != "ab" || !g.FinishedAt.Equal(t0.Add(2*time.Minute)) || !g.LastActivity.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("%+v", g)
 	}
-	if err := s.FinishJob(j.ID, fin, t0); !errors.Is(err, ErrConflict) {
+	if err := s.FinishJob(a.ID, j.ID, fin, t0); !errors.Is(err, ErrConflict) {
 		t.Fatalf("double finish: %v", err)
 	}
 }
@@ -251,18 +253,18 @@ func TestExpireAndStale(t *testing.T) {
 	// claim stale and fresh at different times
 	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Hour)), stale.ID)
 	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Second)), fresh.ID)
-	n, err := s.ExpirePending(t0.Add(-time.Hour))
+	n, err := s.ExpirePending(t0.Add(-time.Hour), t0)
 	if err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
 	}
-	n, err = s.FailStale(t0.Add(-10 * time.Minute))
+	n, err = s.FailStale(t0.Add(-10*time.Minute), t0)
 	if err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
 	}
 	o, _ := s.GetJob(old.ID)
 	st, _ := s.GetJob(stale.ID)
 	fr, _ := s.GetJob(fresh.ID)
-	if o.Status != StatusExpired || st.Status != StatusFailed || st.Error != "agente parou de responder" || st.FinishedAt == nil || fr.Status != StatusRunning {
+	if o.Status != StatusExpired || st.Status != StatusFailed || st.Error != "agente parou de responder" || st.FinishedAt == nil || !st.FinishedAt.Equal(t0) || fr.Status != StatusRunning {
 		t.Fatalf("%+v %+v %+v", o, st, fr)
 	}
 }
@@ -272,17 +274,17 @@ func TestAppendLogUpdatesActivity(t *testing.T) {
 	a := newAgent(t, s)
 	j := mkJob(t, s, a.ID, "pg", t0)
 	s.ClaimNextJob(a.ID, t0)
-	if err := s.AppendLog(j.ID, "hello\n", t0.Add(time.Minute)); err != nil {
+	if err := s.AppendLog(a.ID, j.ID, "hello\n", t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AppendLog(j.ID, "", t0.Add(2*time.Minute)); err != nil {
+	if err := s.AppendLog(a.ID, j.ID, "", t0.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	g, _ := s.GetJob(j.ID)
 	if g.Log != "hello\n" || !g.LastActivity.Equal(t0.Add(2*time.Minute)) {
 		t.Fatalf("%+v", g)
 	}
-	if err := s.AppendLog(404, "x", t0); !errors.Is(err, ErrNotFound) {
+	if err := s.AppendLog(a.ID, 404, "x", t0); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 }
@@ -291,13 +293,14 @@ func TestAppendLogCap(t *testing.T) {
 	s := newStore(t)
 	a := newAgent(t, s)
 	j := mkJob(t, s, a.ID, "pg", t0)
+	s.ClaimNextJob(a.ID, t0)
 	chunk := strings.Repeat("a", 1<<20)
 	for i := 0; i < 3; i++ {
-		if err := s.AppendLog(j.ID, chunk, t0); err != nil {
+		if err := s.AppendLog(a.ID, j.ID, chunk, t0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s.AppendLog(j.ID, "END", t0)
+	s.AppendLog(a.ID, j.ID, "END", t0)
 	g, _ := s.GetJob(j.ID)
 	if len(g.Log) != maxLogBytes || !strings.HasPrefix(g.Log, truncMarker) || !strings.HasSuffix(g.Log, "END") || strings.Count(g.Log, "truncado") != 1 {
 		t.Fatalf("len=%d prefix=%q", len(g.Log), g.Log[:30])
@@ -339,5 +342,108 @@ func TestListFilterAndBackups(t *testing.T) {
 	got, _ := s.ListJobs(JobFilter{AgentID: &a.ID, TargetID: &tid, Status: "success", Kind: "backup", From: &from, Limit: 1, Offset: 1})
 	if len(got) != 1 || got[0].ID != ids[1] {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestFinishInvalidStatus(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	j := mkJob(t, s, a.ID, "pg", t0)
+	s.ClaimNextJob(a.ID, t0)
+	for _, st := range []string{"", "running", "pending", "garbage"} {
+		if err := s.FinishJob(a.ID, j.ID, protocol.JobFinish{Status: st}, t0); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("%q: %v", st, err)
+		}
+	}
+	if err := s.FinishJob(a.ID, j.ID, protocol.JobFinish{Status: protocol.StatusFailed, Error: "x"}, t0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLogRejectedWhenNotRunning(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	j := mkJob(t, s, a.ID, "pg", t0)
+	if err := s.AppendLog(a.ID, j.ID, "x", t0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pending: %v", err)
+	}
+	s.ClaimNextJob(a.ID, t0)
+	s.FinishJob(a.ID, j.ID, protocol.JobFinish{Status: protocol.StatusSuccess}, t0)
+	if err := s.AppendLog(a.ID, j.ID, "x", t0); !errors.Is(err, ErrConflict) {
+		t.Fatalf("finished: %v", err)
+	}
+	if g, _ := s.GetJob(j.ID); g.Log != "" {
+		t.Fatalf("log written: %q", g.Log)
+	}
+}
+
+func TestOtherAgentsJobNotFound(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	b, _ := s.CreateAgent("b", []byte("hb"))
+	j := mkJob(t, s, a.ID, "pg", t0)
+	s.ClaimNextJob(a.ID, t0)
+	if err := s.AppendLog(b.ID, j.ID, "x", t0); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if err := s.StartJob(b.ID, j.ID, t0); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if err := s.FinishJob(b.ID, j.ID, protocol.JobFinish{Status: protocol.StatusSuccess}, t0); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if g, _ := s.GetJob(j.ID); g.Status != StatusRunning || g.Log != "" {
+		t.Fatalf("%+v", g)
+	}
+}
+
+func TestAppendLogUTF8Cut(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	j := mkJob(t, s, a.ID, "pg", t0)
+	s.ClaimNextJob(a.ID, t0)
+	chunk := strings.Repeat("é日", 1<<18) // 5 bytes per pair
+	for i := 0; i < 4; i++ {
+		if err := s.AppendLog(a.ID, j.ID, chunk+"x", t0); err != nil {
+			t.Fatal(err)
+		}
+		g, _ := s.GetJob(j.ID)
+		if !utf8.ValidString(g.Log) || len(g.Log) > maxLogBytes {
+			t.Fatalf("iter %d invalid/oversize len=%d", i, len(g.Log))
+		}
+	}
+}
+
+func TestOpenPathWithSpecialChars(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "a#b?c%d.db")
+	s, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.CreateAgent("x", []byte("h"))
+	s.Close()
+	if _, err := os.Stat(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListJobsLimitsAndTo(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	for i := 0; i < 520; i++ {
+		mkJob(t, s, a.ID, "pg", t0.Add(time.Duration(i)*time.Second))
+	}
+	got, _ := s.ListJobs(JobFilter{})
+	if len(got) != 50 {
+		t.Fatalf("default %d", len(got))
+	}
+	got, _ = s.ListJobs(JobFilter{Limit: 9999})
+	if len(got) != 500 {
+		t.Fatalf("cap %d", len(got))
+	}
+	to := t0.Add(9 * time.Second)
+	got, _ = s.ListJobs(JobFilter{To: &to, Limit: 100})
+	if len(got) != 10 || !got[0].CreatedAt.Equal(to) {
+		t.Fatalf("to filter: %d", len(got))
 	}
 }
