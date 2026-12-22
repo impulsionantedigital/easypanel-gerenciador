@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -17,13 +16,7 @@ import (
 type postgres struct{ c config.DBConn }
 
 func (p *postgres) env() []string {
-	var env []string
-	for _, k := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ"} {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
-	}
-	return append(env, "PGPASSWORD="+p.c.Password, "PGCONNECT_TIMEOUT=10")
+	return append(baseEnv(), "PGPASSWORD="+p.c.Password, "PGCONNECT_TIMEOUT=10")
 }
 
 // conninfo returns db as an escaped conninfo string so libpq never

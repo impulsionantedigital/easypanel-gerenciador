@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/config"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
@@ -28,8 +29,20 @@ func New(c config.DBConn) (Client, error) {
 	case protocol.DBPostgres:
 		return &postgres{c: c}, nil
 	case protocol.DBMySQL:
-		return nil, fmt.Errorf("mysql client not implemented")
+		return &mysql{c: c}, nil
 	default:
 		return nil, fmt.Errorf("unknown database type %q", c.Type)
 	}
+}
+
+// baseEnv returns the allowlisted subset of the agent environment that child
+// processes may inherit; tool-specific variables are appended by callers.
+func baseEnv() []string {
+	var env []string
+	for _, k := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
