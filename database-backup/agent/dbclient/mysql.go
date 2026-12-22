@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/config"
 )
@@ -17,8 +18,34 @@ import (
 type mysql struct {
 	c config.DBConn
 
-	gtidOnce sync.Once
-	gtid     bool
+	gtid, sandbox helpCache
+}
+
+// helpCache caches a flag-support probe; only definitive results are stored.
+type helpCache struct {
+	mu   sync.Mutex
+	done bool
+	val  bool
+}
+
+// supports reports whether `tool --help` mentions flag. Detection is
+// independent of the caller's context; failures are returned, not cached.
+func (h *helpCache) supports(env []string, tool, flag string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.done {
+		return h.val, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, tool, "--no-defaults", "--help")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return false, fmt.Errorf("%s --help: %w", tool, err)
+	}
+	h.done, h.val = true, bytes.Contains(out, []byte(flag))
+	return h.val, nil
 }
 
 func (m *mysql) env() []string {
@@ -48,10 +75,25 @@ func checkName(db string) error {
 
 func quoteBacktick(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
+func (m *mysql) queryArgs(sql string) []string {
+	args := append([]string{"--no-defaults", "-N", "-B", "--raw", "--local-infile=0", "--connect-timeout=10"}, m.connArgs()...)
+	return append(args, "-e", sql)
+}
+
+// restoreArgs hardens the client against hostile dump content: no client
+// commands (--binary-mode), no LOAD DATA LOCAL, optional --sandbox.
+func (m *mysql) restoreArgs(db string, sandbox bool) []string {
+	args := []string{"--no-defaults", "--binary-mode", "--local-infile=0", "--connect-timeout=10"}
+	if sandbox {
+		args = append(args, "--sandbox")
+	}
+	args = append(args, m.connArgs()...)
+	return append(args, "--", db)
+}
+
 // query runs sql through mysql -N -B and returns trimmed stdout.
 func (m *mysql) query(ctx context.Context, sql string) (string, error) {
-	args := append([]string{"-N", "-B", "--connect-timeout=10"}, m.connArgs()...)
-	cmd := m.cmd(ctx, "mysql", append(args, "-e", sql)...)
+	cmd := m.cmd(ctx, "mysql", m.queryArgs(sql)...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -79,18 +121,8 @@ func (m *mysql) ListDatabases(ctx context.Context) ([]string, error) {
 	return dbs, nil
 }
 
-// supportsGTIDPurged reports (once) whether the local mysqldump knows
-// --set-gtid-purged; the MariaDB client does not.
-func (m *mysql) supportsGTIDPurged(ctx context.Context) bool {
-	m.gtidOnce.Do(func() {
-		out, err := m.cmd(ctx, "mysqldump", "--help").Output()
-		m.gtid = err == nil && bytes.Contains(out, []byte("--set-gtid-purged"))
-	})
-	return m.gtid
-}
-
 func (m *mysql) dumpArgs(db string, gtid bool) []string {
-	args := []string{"--single-transaction", "--routines", "--triggers", "--events"}
+	args := []string{"--no-defaults", "--single-transaction", "--routines", "--triggers", "--events"}
 	if gtid {
 		args = append(args, "--set-gtid-purged=OFF")
 	}
@@ -102,7 +134,11 @@ func (m *mysql) Dump(ctx context.Context, db string, w io.Writer, stderr io.Writ
 	if err := checkName(db); err != nil {
 		return err
 	}
-	cmd := m.cmd(ctx, "mysqldump", m.dumpArgs(db, m.supportsGTIDPurged(ctx))...)
+	gtid, err := m.gtid.supports(m.env(), "mysqldump", "--set-gtid-purged")
+	if err != nil {
+		return err
+	}
+	cmd := m.cmd(ctx, "mysqldump", m.dumpArgs(db, gtid)...)
 	cmd.Stdout, cmd.Stderr = w, stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("mysqldump: %w", err)
@@ -126,8 +162,11 @@ func (m *mysql) Restore(ctx context.Context, db string, r io.Reader, stderr io.W
 	if err := checkName(db); err != nil {
 		return err
 	}
-	args := append([]string{"--connect-timeout=10"}, m.connArgs()...)
-	cmd := m.cmd(ctx, "mysql", append(args, "--", db)...)
+	sandbox, err := m.sandbox.supports(m.env(), "mysql", "--sandbox")
+	if err != nil {
+		return err
+	}
+	cmd := m.cmd(ctx, "mysql", m.restoreArgs(db, sandbox)...)
 	cmd.Stdin, cmd.Stderr = r, stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("mysql restore: %w", err)

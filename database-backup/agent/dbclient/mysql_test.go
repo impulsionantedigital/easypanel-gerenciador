@@ -56,3 +56,28 @@ func TestMySQLDumpArgs(t *testing.T) {
 		t.Errorf("quote: %s", got)
 	}
 }
+
+func TestMySQLRestoreArgs(t *testing.T) {
+	m := &mysql{c: config.DBConn{Host: "h", Port: 3306, User: "u"}}
+	for _, sandbox := range []bool{false, true} {
+		a := m.restoreArgs("my-app", sandbox)
+		if a[0] != "--no-defaults" || a[len(a)-2] != "--" || a[len(a)-1] != "my-app" {
+			t.Errorf("args: %v", a)
+		}
+		for _, want := range []string{"--binary-mode", "--local-infile=0"} {
+			if !slices.Contains(a, want) {
+				t.Errorf("missing %s: %v", want, a)
+			}
+		}
+		if slices.Contains(a, "--sandbox") != sandbox {
+			t.Errorf("sandbox=%v args %v", sandbox, a)
+		}
+	}
+	q := m.queryArgs("SELECT 1")
+	if q[0] != "--no-defaults" || !slices.Contains(q, "--raw") || !slices.Contains(q, "--local-infile=0") {
+		t.Errorf("query args: %v", q)
+	}
+	if d := m.dumpArgs("x", false); d[0] != "--no-defaults" {
+		t.Errorf("dump args: %v", d)
+	}
+}

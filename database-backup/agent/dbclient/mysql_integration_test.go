@@ -72,7 +72,8 @@ func TestMySQLRoundTrip(t *testing.T) {
 			mysqlExec(t, c, db, "CREATE TABLE t(id int); INSERT INTO t VALUES (1),(2),(3); "+
 				"CREATE TABLE log(n int); "+
 				"CREATE TRIGGER trg AFTER INSERT ON t FOR EACH ROW INSERT INTO log VALUES (NEW.id); "+
-				"CREATE PROCEDURE answer() SELECT 42")
+				"CREATE PROCEDURE answer() SELECT 42; "+
+				"CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DISABLE DO INSERT INTO log VALUES (0)")
 
 			var dump, stderr bytes.Buffer
 			if err := cl.Dump(ctx, db, &dump, &stderr); err != nil {
@@ -95,6 +96,9 @@ func TestMySQLRoundTrip(t *testing.T) {
 				}
 				if got := q("SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema=DATABASE() AND trigger_name='trg'"); got != "1" {
 					t.Errorf("trigger count = %s", got)
+				}
+				if got := q("SELECT COUNT(*) FROM information_schema.events WHERE event_schema=DATABASE() AND event_name='ev'"); got != "1" {
+					t.Errorf("event count = %s", got)
 				}
 				if got := q("SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema=DATABASE() AND routine_name='answer'"); got != "1" {
 					t.Errorf("routine count = %s", got)
@@ -158,6 +162,28 @@ func TestMySQLDumpBadPassword(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), "Access denied") {
 				t.Errorf("stderr = %q", stderr.String())
+			}
+		})
+	}
+}
+
+func TestMySQLRestoreIgnoresClientCommands(t *testing.T) {
+	for _, tg := range myTargets {
+		t.Run(tg.name, func(t *testing.T) {
+			c := myConn(t, tg.addr(), "secret")
+			cl, _ := New(c)
+			db := uniqueName("My-Evil")
+			newMyDB(t, c, db)
+			f1 := "/tmp/pwned-bang-" + uniqueName("x")
+			f2 := "/tmp/pwned-system-" + uniqueName("x")
+			t.Cleanup(func() { os.Remove(f1); os.Remove(f2) })
+			dump := "\\! touch " + f1 + "\nsystem touch " + f2 + "\nCREATE TABLE ok(id int);\n"
+			var stderr bytes.Buffer
+			_ = cl.Restore(context.Background(), db, strings.NewReader(dump), &stderr) // may error or ignore
+			for _, f := range []string{f1, f2} {
+				if _, err := os.Stat(f); err == nil {
+					t.Errorf("client command executed: %s created", f)
+				}
 			}
 		})
 	}
