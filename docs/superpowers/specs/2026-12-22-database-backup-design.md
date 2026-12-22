@@ -177,6 +177,12 @@ A central também tem credenciais do S3 para: **retenção** (apagar backups ant
 - Job em `running` sem notícia do agente (sem log/heartbeat do job) por mais que `JOB_STALE_TIMEOUT` (padrão 2h) → `failed` com motivo "agente parou de responder".
 - Após backup com sucesso: manter os N mais recentes **com sucesso** daquele target; apagar do S3 e marcar como removido no histórico os mais antigos.
 
+### 7.3.1 Backup da própria central (aprovado pelo usuário)
+
+- Persistência da central: SQLite em `/data` (aprovado).
+- Diariamente (cron `SELF_BACKUP_CRON`, padrão `0 3 * * *`), a central gera uma cópia consistente do SQLite (`VACUUM INTO` ou backup API), compacta e envia para `_central/{AAAA-MM-DD}.db.gz` no mesmo bucket. Retenção `SELF_BACKUP_RETENTION` (padrão 14).
+- README documenta como restaurar: baixar o arquivo, descompactar em `/data` e reiniciar.
+
 ### 7.4 Caminho no S3
 
 `{pasta_destino}/{banco}/{AAAA-MM-DD_HH-mm-ss}.sql.gz`
