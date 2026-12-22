@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -62,17 +61,6 @@ func (m *mysql) cmd(ctx context.Context, tool string, args ...string) *exec.Cmd 
 	return cmd
 }
 
-// checkName rejects names that a CLI tool could parse as an option.
-func checkName(db string) error {
-	if db == "" {
-		return fmt.Errorf("empty database name")
-	}
-	if strings.HasPrefix(db, "-") {
-		return fmt.Errorf("invalid database name %q: must not start with '-'", db)
-	}
-	return nil
-}
-
 func quoteBacktick(s string) string { return "`" + strings.ReplaceAll(s, "`", "``") + "`" }
 
 func (m *mysql) queryArgs(sql string) []string {
@@ -106,19 +94,14 @@ func (m *mysql) Version(ctx context.Context) (string, error) {
 	return m.query(ctx, "SELECT VERSION()")
 }
 
+var mysqlSystemDBs = []string{"mysql", "information_schema", "performance_schema", "sys"}
+
 func (m *mysql) ListDatabases(ctx context.Context) ([]string, error) {
-	out, err := m.query(ctx, "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('mysql','information_schema','performance_schema','sys')")
+	out, err := m.query(ctx, "SELECT HEX(schema_name) FROM information_schema.schemata")
 	if err != nil {
 		return nil, err
 	}
-	var dbs []string
-	for _, l := range strings.Split(out, "\n") {
-		if l != "" {
-			dbs = append(dbs, l)
-		}
-	}
-	sort.Strings(dbs)
-	return dbs, nil
+	return decodeNames(out, mysqlSystemDBs...)
 }
 
 func (m *mysql) dumpArgs(db string, gtid bool) []string {

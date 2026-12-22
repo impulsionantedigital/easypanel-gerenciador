@@ -188,3 +188,22 @@ func TestMySQLRestoreIgnoresClientCommands(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQLListDatabasesNewlineName(t *testing.T) {
+	for _, tg := range myTargets {
+		t.Run(tg.name, func(t *testing.T) {
+			c := myConn(t, tg.addr(), "secret")
+			cl, _ := New(c)
+			name := "nl\nmysql" + uniqueName("")
+			mysqlExec(t, c, "", "CREATE DATABASE "+quoteBacktick(name))
+			t.Cleanup(func() { mysqlExec(t, c, "", "DROP DATABASE IF EXISTS "+quoteBacktick(name)) })
+			dbs, err := cl.ListDatabases(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(dbs, name) || slices.Contains(dbs, "nl") || slices.Contains(dbs, "mysql") {
+				t.Errorf("dbs = %q", dbs)
+			}
+		})
+	}
+}

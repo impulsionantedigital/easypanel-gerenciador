@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -56,21 +55,17 @@ func (p *postgres) Version(ctx context.Context) (string, error) {
 
 func (p *postgres) ListDatabases(ctx context.Context) ([]string, error) {
 	out, err := p.query(ctx, "postgres",
-		"SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn AND datname NOT IN ('postgres','template0','template1')")
+		"SELECT encode(convert_to(datname,'UTF8'),'hex') FROM pg_database WHERE NOT datistemplate AND datallowconn")
 	if err != nil {
 		return nil, err
 	}
-	var dbs []string
-	for _, l := range strings.Split(out, "\n") {
-		if l != "" {
-			dbs = append(dbs, l)
-		}
-	}
-	sort.Strings(dbs)
-	return dbs, nil
+	return decodeNames(out, "postgres", "template0", "template1")
 }
 
 func (p *postgres) Dump(ctx context.Context, db string, w io.Writer, stderr io.Writer) error {
+	if err := checkName(db); err != nil {
+		return err
+	}
 	args := append([]string{"--no-owner", "--no-privileges"}, p.connArgs(db)...)
 	cmd := p.cmd(ctx, "pg_dump", args...)
 	hf := &headerFilter{w: w}
@@ -126,6 +121,9 @@ func (h *headerFilter) flush() error {
 }
 
 func (p *postgres) Recreate(ctx context.Context, db string) error {
+	if err := checkName(db); err != nil {
+		return err
+	}
 	steps := []string{
 		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = " + quoteLiteral(db) + " AND pid <> pg_backend_pid()",
 		"DROP DATABASE IF EXISTS " + quoteIdent(db),
@@ -140,6 +138,9 @@ func (p *postgres) Recreate(ctx context.Context, db string) error {
 }
 
 func (p *postgres) Restore(ctx context.Context, db string, r io.Reader, stderr io.Writer) error {
+	if err := checkName(db); err != nil {
+		return err
+	}
 	args := append([]string{"-q", "-v", "ON_ERROR_STOP=1"}, p.connArgs(db)...)
 	cmd := p.cmd(ctx, "psql", args...)
 	cmd.Stdin, cmd.Stderr = r, stderr

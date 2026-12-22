@@ -198,3 +198,21 @@ func TestPostgresConninfoLikeName(t *testing.T) {
 		})
 	}
 }
+
+func TestPostgresListDatabasesNewlineName(t *testing.T) {
+	for _, tg := range pgTargets {
+		t.Run(tg.name, func(t *testing.T) {
+			c := pgConn(t, tg.addr(), "secret")
+			cl, _ := New(c)
+			name := "nl\ntemplate0" + uniqueName("")
+			newDB(t, c, name)
+			dbs, err := cl.ListDatabases(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(dbs, name) || slices.Contains(dbs, "nl") || slices.Contains(dbs, "template0") {
+				t.Errorf("dbs = %q", dbs)
+			}
+		})
+	}
+}

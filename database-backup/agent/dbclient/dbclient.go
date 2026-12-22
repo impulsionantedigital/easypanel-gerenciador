@@ -4,9 +4,13 @@ package dbclient
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"sort"
+	"strings"
+	"unicode"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/config"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
@@ -45,4 +49,49 @@ func baseEnv() []string {
 		}
 	}
 	return env
+}
+
+// checkName rejects database names that are empty, could be parsed as a CLI
+// option, or contain control characters (which break line-based parsing).
+func checkName(db string) error {
+	if db == "" {
+		return fmt.Errorf("empty database name")
+	}
+	if strings.HasPrefix(db, "-") {
+		return fmt.Errorf("invalid database name %q: must not start with '-'", db)
+	}
+	for _, r := range db {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("invalid database name %q: must not contain control characters", db)
+		}
+	}
+	return nil
+}
+
+// decodeNames decodes one hex-encoded name per line, drops excluded names
+// and returns the rest sorted.
+func decodeNames(out string, exclude ...string) ([]string, error) {
+	var dbs []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		b, err := hex.DecodeString(l)
+		if err != nil {
+			return nil, fmt.Errorf("decode database name %q: %w", l, err)
+		}
+		name := string(b)
+		skip := false
+		for _, e := range exclude {
+			if name == e {
+				skip = true
+			}
+		}
+		if !skip {
+			dbs = append(dbs, name)
+		}
+	}
+	sort.Strings(dbs)
+	return dbs, nil
 }
