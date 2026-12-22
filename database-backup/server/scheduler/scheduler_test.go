@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -20,10 +21,25 @@ type fakeS3 struct {
 	mu      sync.Mutex
 	deleted []string
 	delErr  map[string]error
+	sizes   map[string]int64 // objects visible to Head
+	list    []s3store.Object
+	uploads []string
 }
 
 func (f *fakeS3) Upload(ctx context.Context, key string, r io.Reader, meta map[string]string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uploads = append(f.uploads, key)
 	return 0, nil
+}
+func (f *fakeS3) Head(ctx context.Context, key string) (map[string]string, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, ok := f.sizes[key]
+	if !ok {
+		return nil, 0, s3store.ErrNotFound
+	}
+	return nil, n, nil
 }
 func (f *fakeS3) Delete(ctx context.Context, key string) error {
 	f.mu.Lock()
@@ -35,7 +51,7 @@ func (f *fakeS3) Delete(ctx context.Context, key string) error {
 	return nil
 }
 func (f *fakeS3) ListPrefix(ctx context.Context, prefix string) ([]s3store.Object, error) {
-	return nil, nil
+	return f.list, nil
 }
 
 type env struct {
@@ -72,7 +88,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{st: st, s3: &fakeS3{}, agent: a, target: tg, now: t0}
+	e := &env{st: st, s3: &fakeS3{sizes: map[string]int64{}}, agent: a, target: tg, now: t0}
 	e.sch = New(st, e.s3, loc, Config{
 		PendingExpiry: time.Hour, StaleTimeout: 2 * time.Hour, SelfBackupRetention: 2,
 		Now: func() time.Time { return e.now },
@@ -128,8 +144,8 @@ func TestKeyAndMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "srv/main/My-App/2026-12-22_09-00-00.sql.gz"; j.S3Key != want {
-		t.Errorf("key %q want %q", j.S3Key, want)
+	if !regexp.MustCompile(`^srv/main/My-App/2026-12-22_09-00-00-[0-9a-f]{6}\.sql\.gz$`).MatchString(j.S3Key) {
+		t.Errorf("key %q", j.S3Key)
 	}
 	want := map[string]string{
 		"server": "srv", "connection": "main", "db-type": "postgres", "database": "My-App",
@@ -157,10 +173,11 @@ func (e *env) finished(t *testing.T, status string, at time.Time) store.Job {
 	if _, err := e.st.ClaimNextJob(e.agent.ID, at); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.st.FinishJob(e.agent.ID, j.ID, protocol.JobFinish{Status: status}, at); err != nil {
+	if err := e.st.FinishJob(e.agent.ID, j.ID, protocol.JobFinish{Status: status, SizeBytes: 100, Sha256: "abc"}, at); err != nil {
 		t.Fatal(err)
 	}
 	j, _ = e.st.GetJob(j.ID)
+	e.s3.sizes[j.S3Key] = 100
 	return j
 }
 
@@ -186,6 +203,31 @@ func TestRetention(t *testing.T) {
 	g3, _ := e.st.GetJob(j3.ID)
 	if g1.DeletedAt == nil || g2.DeletedAt != nil || g3.DeletedAt != nil {
 		t.Errorf("deleted_at: %v %v %v", g1.DeletedAt, g2.DeletedAt, g3.DeletedAt)
+	}
+}
+
+func TestRetentionRequiresVerifiedBackup(t *testing.T) {
+	ctx := context.Background()
+	cases := map[string]func(e *env, j *store.Job){
+		"missing object": func(e *env, j *store.Job) { delete(e.s3.sizes, j.S3Key) },
+		"size mismatch":  func(e *env, j *store.Job) { e.s3.sizes[j.S3Key] = 99 },
+		"zero size":      func(e *env, j *store.Job) { e.s3.sizes[j.S3Key] = 0; j.SizeBytes = 0 },
+		"empty sha":      func(e *env, j *store.Job) { j.Sha256 = "" },
+	}
+	for name, mut := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.finished(t, "success", t0.Add(1*time.Minute))
+			e.finished(t, "success", t0.Add(2*time.Minute))
+			j := e.finished(t, "success", t0.Add(3*time.Minute))
+			mut(e, &j)
+			if err := e.sch.ApplyRetention(ctx, j); err != nil {
+				t.Fatal(err)
+			}
+			if len(e.s3.deleted) != 0 {
+				t.Fatalf("deleted %v", e.s3.deleted)
+			}
+		})
 	}
 }
 
@@ -314,7 +356,69 @@ func TestSweepRequeuesUnacked(t *testing.T) {
 	}
 }
 
+func TestStartIdempotentAndStops(t *testing.T) {
+	e := newEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{}, 2)
+	for i := 0; i < 2; i++ {
+		go func() { e.sch.Start(ctx); done <- struct{}{} }()
+	}
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-done: // the second Start is a no-op and returns immediately
+	case <-time.After(2 * time.Second):
+		t.Fatal("second Start did not return")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not stop after ctx cancel")
+	}
+}
+
+func TestReloadConcurrentWithUpcoming(t *testing.T) {
+	e := newEnv(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 20; k++ {
+				if err := e.sch.Reload(); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for k := 0; k < 50; k++ {
+				e.sch.Upcoming(5)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestConcurrentEnqueueSingleJob(t *testing.T) {
+	e := newEnv(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); e.sch.EnqueueBackup(e.target, "manual", e.now) }()
+	}
+	wg.Wait()
+	if jobs, _ := e.st.ListJobs(store.JobFilter{}); len(jobs) != 1 {
+		t.Fatalf("%d jobs created", len(jobs))
+	}
+}
+
 func TestValidateCron(t *testing.T) {
+	for _, bad := range []string{"TZ=UTC 0 2 * * *", "CRON_TZ=Asia/Tokyo 0 2 * * *"} {
+		if ValidateCron(bad) == nil {
+			t.Errorf("%q should be invalid", bad)
+		}
+	}
 	if err := ValidateCron("0 2 * * *"); err != nil {
 		t.Error(err)
 	}
@@ -363,5 +467,27 @@ func TestReloadAndUpcoming(t *testing.T) {
 	}
 	if got := e.sch.Upcoming(1); len(got) != 1 {
 		t.Errorf("limit: %v", got)
+	}
+}
+
+func TestPruneSelfBackupsSafety(t *testing.T) {
+	e := newEnv(t)
+	fresh := "_central/2026-12-22.db.gz"
+	e.s3.list = []s3store.Object{
+		{Key: "_central/2026-12-18.db.gz"}, {Key: "_central/2026-12-19.db.gz"},
+		{Key: "_central/zzz"}, {Key: "_central/2099-01-01.db.gz"}, {Key: fresh},
+	}
+	if err := e.sch.pruneSelfBackups(context.Background(), fresh); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, k := range e.s3.deleted {
+		got[k] = true
+	}
+	if got[fresh] || got["_central/zzz"] {
+		t.Fatalf("deleted protected key: %v", e.s3.deleted)
+	}
+	if !got["_central/2026-12-18.db.gz"] || !got["_central/2026-12-19.db.gz"] || got["_central/2099-01-01.db.gz"] {
+		t.Fatalf("deleted=%v", e.s3.deleted)
 	}
 }

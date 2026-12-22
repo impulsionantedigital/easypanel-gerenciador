@@ -503,3 +503,13 @@ func TestRevokeFailsPendingAndBlocksClaim(t *testing.T) {
 		t.Fatalf("%v %v", c, err)
 	}
 }
+
+func TestCreateAgentDuplicateName(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.CreateAgent("dup", []byte("h1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAgent("dup", []byte("h2")); !errors.Is(err, ErrConflict) {
+		t.Fatalf("got %v want ErrConflict", err)
+	}
+}

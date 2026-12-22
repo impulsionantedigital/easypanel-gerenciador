@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 )
 
 const selfBackupPrefix = "_central/"
+
+var selfKeyRe = regexp.MustCompile(`^_central/\d{4}-\d{2}-\d{2}\.db\.gz$`)
 
 // SelfBackup uploads a gzipped consistent copy of the SQLite database and
 // prunes old copies beyond SelfBackupRetention.
@@ -39,25 +42,35 @@ func (s *Scheduler) SelfBackup(ctx context.Context, now time.Time) error {
 	}
 	defer f.Close()
 	local := now.In(s.loc)
-	if _, err := s.s3.Upload(ctx, s3store.SelfBackupKey(local), f, map[string]string{
+	key := s3store.SelfBackupKey(local)
+	if _, err := s.s3.Upload(ctx, key, f, map[string]string{
 		"created-at": local.Format(time.RFC3339),
 	}); err != nil {
 		return fmt.Errorf("self-backup: upload: %w", err)
 	}
-	return s.pruneSelfBackups(ctx)
+	return s.pruneSelfBackups(ctx, key)
 }
 
-func (s *Scheduler) pruneSelfBackups(ctx context.Context) error {
+func (s *Scheduler) pruneSelfBackups(ctx context.Context, fresh string) error {
 	objs, err := s.s3.ListPrefix(ctx, selfBackupPrefix)
 	if err != nil {
 		return fmt.Errorf("self-backup: list: %w", err)
 	}
+	// only well-formed self-backup keys are candidates, never the fresh one
+	cand := objs[:0:0]
+	for _, o := range objs {
+		if selfKeyRe.MatchString(o.Key) && o.Key != fresh {
+			cand = append(cand, o)
+		}
+	}
+	objs = cand
 	keep := s.cfg.SelfBackupRetention
 	if keep < 1 {
 		keep = 1
 	}
 	// keys embed the date, so key order is chronological
 	sort.Slice(objs, func(i, j int) bool { return objs[i].Key > objs[j].Key })
+	keep-- // the fresh backup occupies one slot
 	if len(objs) <= keep {
 		return nil
 	}

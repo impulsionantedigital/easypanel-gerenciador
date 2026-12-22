@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"log"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -38,6 +40,7 @@ const (
 type ObjectStore interface {
 	Upload(ctx context.Context, key string, r io.Reader, meta map[string]string) (int64, error)
 	Delete(ctx context.Context, key string) error
+	Head(ctx context.Context, key string) (map[string]string, int64, error)
 	ListPrefix(ctx context.Context, prefix string) ([]s3store.Object, error)
 }
 
@@ -45,7 +48,6 @@ type Config struct {
 	PendingExpiry, StaleTimeout time.Duration
 	SelfBackupCron              string
 	SelfBackupRetention         int
-	DBPath                      string
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 }
@@ -62,6 +64,8 @@ type Scheduler struct {
 	cfg Config
 
 	mu        sync.Mutex
+	enqueueMu sync.Mutex
+	started   bool
 	cron      *cron.Cron
 	entries   map[int64]cron.EntryID
 	schedules map[int64]cron.Schedule
@@ -71,6 +75,9 @@ var parser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cr
 
 // ValidateCron checks a standard 5-field cron expression.
 func ValidateCron(expr string) error {
+	if e := strings.TrimSpace(expr); strings.HasPrefix(e, "TZ=") || strings.HasPrefix(e, "CRON_TZ=") {
+		return errors.New("scheduler: timezone prefix not allowed in cron expression")
+	}
 	_, err := parser.Parse(expr)
 	return err
 }
@@ -84,7 +91,8 @@ func New(st *store.Store, s3 ObjectStore, loc *time.Location, cfg Config) *Sched
 	}
 	return &Scheduler{
 		st: st, s3: s3, loc: loc, cfg: cfg,
-		cron:      cron.New(cron.WithLocation(loc), cron.WithParser(parser)),
+		cron: cron.New(cron.WithLocation(loc), cron.WithParser(parser),
+			cron.WithChain(cron.Recover(cron.PrintfLogger(log.New(os.Stderr, "scheduler: ", log.LstdFlags))))),
 		entries:   map[int64]cron.EntryID{},
 		schedules: map[int64]cron.Schedule{},
 	}
@@ -94,6 +102,13 @@ func (s *Scheduler) now() time.Time { return s.cfg.Now() }
 
 // Start runs the cron, the minute sweep and the self-backup until ctx is done.
 func (s *Scheduler) Start(ctx context.Context) {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return
+	}
+	s.started = true
+	s.mu.Unlock()
 	if err := s.Reload(); err != nil {
 		log.Printf("scheduler: reload: %v", err)
 	}
@@ -116,12 +131,12 @@ func (s *Scheduler) Start(ctx context.Context) {
 
 // Reload rebuilds the per-target cron entries from the store.
 func (s *Scheduler) Reload() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	targets, err := s.st.ListTargets()
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	for _, id := range s.entries {
 		s.cron.Remove(id)
 	}
@@ -186,6 +201,8 @@ func (s *Scheduler) EnqueueBackup(t store.Target, trigger string, now time.Time)
 	if scheduled && !t.Enabled {
 		return store.Job{}, ErrSkipped
 	}
+	s.enqueueMu.Lock() // serialize HasActiveBackup -> CreateJob
+	defer s.enqueueMu.Unlock()
 	agent, err := s.st.GetAgent(t.AgentID)
 	if err != nil {
 		return store.Job{}, err

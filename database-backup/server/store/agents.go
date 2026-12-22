@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
@@ -45,6 +46,9 @@ func scanAgent(r scanner) (Agent, error) {
 func (s *Store) CreateAgent(name string, tokenHash []byte) (Agent, error) {
 	res, err := s.db.Exec(`INSERT INTO agents (name, token_hash) VALUES (?, ?)`, name, tokenHash)
 	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed: agents.name") {
+			return Agent{}, ErrConflict
+		}
 		return Agent{}, err
 	}
 	id, err := res.LastInsertId()

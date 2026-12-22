@@ -108,6 +108,8 @@ CREATE INDEX jobs_created ON jobs (created_at);
 CREATE INDEX jobs_target ON jobs (target_id, status);
 `, `
 ALTER TABLE jobs ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
+`, `
+CREATE UNIQUE INDEX agents_name_unique ON agents (name);
 `}
 
 func (s *Store) migrate() error {

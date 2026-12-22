@@ -17,6 +17,17 @@ func (s *Scheduler) ApplyRetention(ctx context.Context, j store.Job) error {
 	if j.Kind != protocol.JobBackup || j.Status != store.StatusSuccess || j.TargetID == nil {
 		return nil
 	}
+	// Only prune once the new backup is verified in S3.
+	_, size, err := s.s3.Head(ctx, j.S3Key)
+	switch {
+	case err != nil:
+		log.Printf("scheduler: retention skipped for job %d: head %s: %v", j.ID, j.S3Key, err)
+		return nil
+	case size <= 0 || size != j.SizeBytes || j.Sha256 == "":
+		log.Printf("scheduler: retention skipped for job %d: unverified backup (size=%d reported=%d sha256 set=%t)",
+			j.ID, size, j.SizeBytes, j.Sha256 != "")
+		return nil
+	}
 	t, err := s.st.GetTarget(*j.TargetID)
 	if err != nil {
 		return fmt.Errorf("retention: %w", err)
