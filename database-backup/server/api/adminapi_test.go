@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -52,6 +53,27 @@ type aenv struct {
 	srv    *httptest.Server
 	s3     *fakeObj
 	cookie *http.Cookie
+	mu     sync.Mutex
+	now    time.Time
+}
+
+func (e *aenv) clock() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.now
+}
+
+func (e *aenv) advance(d time.Duration) {
+	e.mu.Lock()
+	e.now = e.now.Add(d)
+	e.mu.Unlock()
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func newAdminEnv(t *testing.T) *aenv {
@@ -61,16 +83,17 @@ func newAdminEnv(t *testing.T) *aenv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	adm, err := auth.NewAdmin("admin", testPass, testSecret, func() time.Time { return t0 })
+	e := &aenv{st: st, now: t0}
+	adm, err := auth.NewAdmin("admin", testPass, testSecret, true, e.clock)
 	if err != nil {
 		t.Fatal(err)
 	}
-	adm.TrustProxy = true
 	obj := &fakeObj{objects: map[string]bool{}}
-	sch := scheduler.New(st, obj, time.UTC, scheduler.Config{Now: func() time.Time { return t0 }})
-	h := NewRouter(Deps{Store: st, Now: func() time.Time { return t0 }, Admin: adm, Scheduler: sch, S3: obj,
+	sch := scheduler.New(st, obj, time.UTC, scheduler.Config{Now: e.clock})
+	h := NewRouter(Deps{Store: st, Now: e.clock, Admin: adm, Scheduler: sch, S3: obj,
 		Web: fstest.MapFS{"index.html": {Data: []byte("<html>spa</html>")}, "app.js": {Data: []byte("js")}}})
-	e := &aenv{st: st, s3: obj, srv: httptest.NewServer(h)}
+	e.s3 = obj
+	e.srv = httptest.NewServer(h)
 	t.Cleanup(e.srv.Close)
 	return e
 }
@@ -130,6 +153,23 @@ func errMsg(b []byte) string {
 	return m["error"]
 }
 
+// mkJob creates a backup job and drives it to the given result.
+func (e *aenv) mkJob(t *testing.T, agentID, targetID int64, key string, created time.Time, fin protocol.JobFinish) store.Job {
+	t.Helper()
+	j, err := e.st.CreateJob(store.Job{AgentID: agentID, TargetID: &targetID, Kind: protocol.JobBackup,
+		Connection: "main", Database: "app", S3Key: key, Meta: map[string]string{"a": "b"}, CreatedAt: created})
+	must(t, err)
+	c, err := e.st.ClaimNextJob(agentID, t0)
+	must(t, err)
+	if c == nil || c.ID != j.ID {
+		t.Fatalf("claimed %v, want job %d", c, j.ID)
+	}
+	must(t, e.st.FinishJob(agentID, j.ID, fin, t0))
+	j, err = e.st.GetJob(j.ID)
+	must(t, err)
+	return j
+}
+
 // fixture: source agent with a successful backup + a target agent.
 type fixture struct {
 	src, dst store.Agent
@@ -139,33 +179,19 @@ type fixture struct {
 
 func (e *aenv) fixture(t *testing.T) fixture {
 	t.Helper()
-	src, _ := e.st.CreateAgent("src", []byte("h1"))
-	dst, _ := e.st.CreateAgent("dst", []byte("h2"))
+	src, err := e.st.CreateAgent("src", []byte("h1"))
+	must(t, err)
+	dst, err := e.st.CreateAgent("dst", []byte("h2"))
+	must(t, err)
 	inv := []protocol.Connection{{Name: "main", Type: protocol.DBPostgres, Databases: []string{"app"}}}
-	if err := e.st.TouchAgentAt(src.ID, "1", inv, t0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.TouchAgentAt(dst.ID, "1", append(inv, protocol.Connection{Name: "my", Type: protocol.DBMySQL, Databases: []string{"x"}},
-		protocol.Connection{Name: "broken", Type: protocol.DBPostgres, Error: "boom"}), t0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.SyncTargets(src.ID, inv); err != nil {
-		t.Fatal(err)
-	}
-	ts, _ := e.st.ListTargets()
-	tid := ts[0].ID
-	j, err := e.st.CreateJob(store.Job{AgentID: src.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app",
-		S3Key: "src/main/app/k.sql.gz", Meta: map[string]string{"a": "b"}, CreatedAt: t0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.st.ClaimNextJob(src.ID, t0); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.st.FinishJob(src.ID, j.ID, protocol.JobFinish{Status: "success", SizeBytes: 10, Sha256: strings.Repeat("a", 64)}, t0); err != nil {
-		t.Fatal(err)
-	}
-	j, _ = e.st.GetJob(j.ID)
+	must(t, e.st.TouchAgentAt(src.ID, "1", inv, t0))
+	must(t, e.st.TouchAgentAt(dst.ID, "1", append(inv, protocol.Connection{Name: "my", Type: protocol.DBMySQL, Databases: []string{"x"}},
+		protocol.Connection{Name: "broken", Type: protocol.DBPostgres, Error: "boom"}), t0))
+	must(t, e.st.SyncTargets(src.ID, inv))
+	ts, err := e.st.ListTargets()
+	must(t, err)
+	j := e.mkJob(t, src.ID, ts[0].ID, "src/main/app/k.sql.gz", t0,
+		protocol.JobFinish{Status: "success", SizeBytes: 10, Sha256: strings.Repeat("a", 64)})
 	e.s3.objects[j.S3Key] = true
 	return fixture{src: src, dst: dst, target: ts[0], backup: j}
 }
@@ -218,10 +244,10 @@ func TestSessionCookieAttributes(t *testing.T) {
 }
 
 func TestNewAdminValidation(t *testing.T) {
-	if _, err := auth.NewAdmin("a", "short", testSecret, nil); err == nil {
+	if _, err := auth.NewAdmin("a", "short", testSecret, true, nil); err == nil {
 		t.Fatal("short password accepted")
 	}
-	if _, err := auth.NewAdmin("a", testPass, "short", nil); err == nil {
+	if _, err := auth.NewAdmin("a", testPass, "short", true, nil); err == nil {
 		t.Fatal("short secret accepted")
 	}
 }
@@ -364,19 +390,21 @@ func TestUpdateTargetInvalidCron(t *testing.T) {
 	if !strings.HasPrefix(errMsg(b), "cron inválido") {
 		t.Fatalf("%s", b)
 	}
-	got, _ := e.st.GetTarget(f.target.ID)
+	got, err := e.st.GetTarget(f.target.ID)
+	must(t, err)
 	if got != f.target {
 		t.Fatalf("target changed: %+v", got)
 	}
 	e.a(t, "PUT", p, `{"enabled":true,"cron":"0 2 * * *","folder_tpl":"{servidor}/x/{banco}","retention":5}`, 200)
-	got, _ = e.st.GetTarget(f.target.ID)
+	got, err = e.st.GetTarget(f.target.ID)
+	must(t, err)
 	if !got.Enabled || got.Cron != "0 2 * * *" || got.Retention != 5 {
 		t.Fatalf("%+v", got)
 	}
 	var d struct {
 		Upcoming []upcomingDTO `json:"upcoming"`
 	}
-	json.Unmarshal(e.a(t, "GET", "/api/admin/dashboard", "", 200), &d)
+	must(t, json.Unmarshal(e.a(t, "GET", "/api/admin/dashboard", "", 200), &d))
 	if len(d.Upcoming) != 1 || d.Upcoming[0].Database != "app" || d.Upcoming[0].AgentName != "src" {
 		t.Fatalf("%+v", d)
 	}
@@ -435,7 +463,6 @@ func TestJobsListAndGet(t *testing.T) {
 	e := newAdminEnv(t)
 	e.login(t)
 	f := e.fixture(t)
-	e.st.AppendLog(f.src.ID, f.backup.ID, "hello", t0) // may be rejected (finished); ignore
 	list := string(e.a(t, "GET", "/api/admin/jobs?agent_id="+itoa(f.src.ID)+"&status=success&kind=backup&limit=5&from=2020-01-01T00:00:00Z", "", 200))
 	if !strings.Contains(list, `"agent_name":"src"`) || strings.Contains(list, `"log"`) {
 		t.Fatalf("%s", list)
@@ -478,45 +505,42 @@ func TestRestoreValidation(t *testing.T) {
 		b, _ := json.Marshal(map[string]any{"agent_id": agent, "connection": conn, "database": db, "confirm": confirm})
 		return string(b)
 	}
-	// failed source job
-	tid := f.target.ID
-	failed, _ := e.st.CreateJob(store.Job{AgentID: f.src.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app", S3Key: "k2", CreatedAt: t0})
-	e.st.ClaimNextJob(f.src.ID, t0)
-	e.st.FinishJob(f.src.ID, failed.ID, protocol.JobFinish{Status: "failed", Error: "x"}, t0)
-	// success but no sha
-	nosha, _ := e.st.CreateJob(store.Job{AgentID: f.src.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app", S3Key: "k3", CreatedAt: t0})
-	e.st.ClaimNextJob(f.src.ID, t0)
-	e.st.FinishJob(f.src.ID, nosha.ID, protocol.JobFinish{Status: "success", SizeBytes: 1}, t0)
+	failed := e.mkJob(t, f.src.ID, f.target.ID, "k2", t0, protocol.JobFinish{Status: "failed", Error: "x"})
+	nosha := e.mkJob(t, f.src.ID, f.target.ID, "k3", t0, protocol.JobFinish{Status: "success", SizeBytes: 1})
 	e.s3.objects["k3"] = true
-	// revoked agent
-	rev, _ := e.st.CreateAgent("rev", []byte("h3"))
-	e.st.TouchAgentAt(rev.ID, "1", []protocol.Connection{{Name: "main", Type: protocol.DBPostgres}}, t0)
-	e.st.RevokeAgentAt(rev.ID, t0)
+	rev, err := e.st.CreateAgent("rev", []byte("h3"))
+	must(t, err)
+	must(t, e.st.TouchAgentAt(rev.ID, "1", []protocol.Connection{{Name: "main", Type: protocol.DBPostgres}}, t0))
+	must(t, e.st.RevokeAgentAt(rev.ID, t0))
 
+	long := strings.Repeat("a", 65)
 	cases := []struct {
 		name, path, body string
 		code             int
+		msg              string
 	}{
-		{"confirm mismatch", path, body(f.dst.ID, "main", "app", "other"), 400},
-		{"failed source", "/api/admin/jobs/" + itoa(failed.ID) + "/restore", body(f.dst.ID, "main", "app", "app"), 400},
-		{"no sha", "/api/admin/jobs/" + itoa(nosha.ID) + "/restore", body(f.dst.ID, "main", "app", "app"), 400},
-		{"source missing", "/api/admin/jobs/9999/restore", body(f.dst.ID, "main", "app", "app"), 404},
-		{"agent missing", path, body(9999, "main", "app", "app"), 404},
-		{"agent revoked", path, body(rev.ID, "main", "app", "app"), 400},
-		{"unknown connection", path, body(f.dst.ID, "nope", "app", "app"), 400},
-		{"connection with error", path, body(f.dst.ID, "broken", "app", "app"), 400},
-		{"db type mismatch", path, body(f.dst.ID, "my", "app", "app"), 400},
-		{"system db", path, body(f.dst.ID, "main", "postgres", "postgres"), 400},
-		{"system db case", path, body(f.dst.ID, "main", "Template0", "Template0"), 400},
-		{"leading dash", path, body(f.dst.ID, "main", "-x", "-x"), 400},
-		{"control char", path, body(f.dst.ID, "main", "a\nb", "a\nb"), 400},
-		{"empty db", path, body(f.dst.ID, "main", "", ""), 400},
-		{"too long", path, body(f.dst.ID, "main", strings.Repeat("a", 65), strings.Repeat("a", 65)), 400},
+		{"confirm mismatch", path, body(f.dst.ID, "main", "app", "other"), 400, "confirmação"},
+		{"failed source", "/api/admin/jobs/" + itoa(failed.ID) + "/restore", body(f.dst.ID, "main", "app", "app"), 400, "sucesso"},
+		{"no sha", "/api/admin/jobs/" + itoa(nosha.ID) + "/restore", body(f.dst.ID, "main", "app", "app"), 400, "SHA-256"},
+		{"source missing", "/api/admin/jobs/9999/restore", body(f.dst.ID, "main", "app", "app"), 404, "origem"},
+		{"agent missing", path, body(9999, "main", "app", "app"), 404, "agente de destino"},
+		{"agent revoked", path, body(rev.ID, "main", "app", "app"), 400, "revogado"},
+		{"unknown connection", path, body(f.dst.ID, "nope", "app", "app"), 400, "inventário"},
+		{"connection with error", path, body(f.dst.ID, "broken", "app", "app"), 400, "com erro"},
+		{"db type mismatch", path, body(f.dst.ID, "my", "app", "app"), 400, "tipo de banco"},
+		{"system db", path, body(f.dst.ID, "main", "postgres", "postgres"), 400, "banco de sistema"},
+		{"system db case", path, body(f.dst.ID, "main", "Template0", "Template0"), 400, "banco de sistema"},
+		{"leading dash", path, body(f.dst.ID, "main", "-x", "-x"), 400, "'-'"},
+		{"control char", path, body(f.dst.ID, "main", "a\nb", "a\nb"), 400, "controle"},
+		{"empty db", path, body(f.dst.ID, "main", "", ""), 400, "1 a 64"},
+		{"too long", path, body(f.dst.ID, "main", long, long), 400, "1 a 64"},
+		{"leading space", path, body(f.dst.ID, "main", " app", " app"), 400, "espaços"},
+		{"trailing space", path, body(f.dst.ID, "main", "app ", "app "), 400, "espaços"},
 	}
 	for _, c := range cases {
 		b := e.a(t, "POST", c.path, c.body, c.code)
-		if errMsg(b) == "" {
-			t.Errorf("%s: empty message", c.name)
+		if !strings.Contains(errMsg(b), c.msg) {
+			t.Errorf("%s: message %q does not contain %q", c.name, errMsg(b), c.msg)
 		}
 	}
 	// S3 object missing
@@ -527,10 +551,15 @@ func TestRestoreValidation(t *testing.T) {
 	}
 	e.s3.objects[f.backup.S3Key] = true
 	// deleted source
-	e.st.MarkDeleted(f.backup.ID, t0)
-	e.a(t, "POST", path, body(f.dst.ID, "main", "app", "app"), 400)
+	must(t, e.st.MarkDeleted(f.backup.ID, t0))
+	b = e.a(t, "POST", path, body(f.dst.ID, "main", "app", "app"), 400)
+	if !strings.Contains(errMsg(b), "removido") {
+		t.Fatalf("%s", b)
+	}
 	// no job was created by any failed attempt
-	if jobs, _ := e.st.ListJobs(store.JobFilter{Kind: "restore"}); len(jobs) != 0 {
+	jobs, err := e.st.ListJobs(store.JobFilter{Kind: "restore"})
+	must(t, err)
+	if len(jobs) != 0 {
 		t.Fatalf("restore jobs created: %d", len(jobs))
 	}
 	// success
@@ -539,9 +568,7 @@ func TestRestoreValidation(t *testing.T) {
 	var dto jobDTO
 	json.Unmarshal(out, &dto)
 	j, err := e.st.GetJob(dto.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	if j.Kind != protocol.JobRestore || j.Status != store.StatusPending || j.AgentID != f.dst.ID || j.S3Key != f2.S3Key ||
 		j.Sha256 != f2.Sha256 || j.TargetID != nil || j.Database != "Loja-2" || j.Connection != "main" || j.Trigger != "manual" {
 		t.Fatalf("%+v", j)
@@ -551,13 +578,10 @@ func TestRestoreValidation(t *testing.T) {
 // fixture2 adds a second verified backup on the same target.
 func (e *aenv) fixture2(t *testing.T) store.Job {
 	t.Helper()
-	ts, _ := e.st.ListTargets()
-	tid := ts[0].ID
-	j, _ := e.st.CreateJob(store.Job{AgentID: ts[0].AgentID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app", S3Key: "good", CreatedAt: t0})
-	e.st.ClaimNextJob(ts[0].AgentID, t0)
-	e.st.FinishJob(ts[0].AgentID, j.ID, protocol.JobFinish{Status: "success", SizeBytes: 1, Sha256: strings.Repeat("b", 64)}, t0)
+	ts, err := e.st.ListTargets()
+	must(t, err)
+	j := e.mkJob(t, ts[0].AgentID, ts[0].ID, "good", t0, protocol.JobFinish{Status: "success", SizeBytes: 1, Sha256: strings.Repeat("b", 64)})
 	e.s3.objects["good"] = true
-	j, _ = e.st.GetJob(j.ID)
 	return j
 }
 
@@ -565,23 +589,17 @@ func TestDashboard(t *testing.T) {
 	e := newAdminEnv(t)
 	e.login(t)
 	f := e.fixture(t)
-	tid := f.target.ID
-	bad, _ := e.st.CreateJob(store.Job{AgentID: f.src.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app", S3Key: "z", CreatedAt: t0})
-	e.st.ClaimNextJob(f.src.ID, t0)
-	e.st.FinishJob(f.src.ID, bad.ID, protocol.JobFinish{Status: "failed", Error: "x"}, t0)
-	old, _ := e.st.CreateJob(store.Job{AgentID: f.src.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", Database: "app", S3Key: "old", CreatedAt: t0.Add(-48 * time.Hour)})
-	e.st.ClaimNextJob(f.src.ID, t0)
-	e.st.FinishJob(f.src.ID, old.ID, protocol.JobFinish{Status: "failed", Error: "x"}, t0)
+	e.mkJob(t, f.src.ID, f.target.ID, "z", t0, protocol.JobFinish{Status: "failed", Error: "x"})
+	e.mkJob(t, f.src.ID, f.target.ID, "old", t0.Add(-48*time.Hour), protocol.JobFinish{Status: "failed", Error: "x"})
 	var d struct {
-		Online, Offline int
-		Failures        int             `json:"failures_24h"`
-		On              int             `json:"agents_online"`
-		Off             int             `json:"agents_offline"`
-		Recent          []jobDTO        `json:"recent_jobs"`
-		Upcoming        json.RawMessage `json:"upcoming"`
+		Failures int             `json:"failures_24h"`
+		On       int             `json:"agents_online"`
+		Off      int             `json:"agents_offline"`
+		Recent   []jobDTO        `json:"recent_jobs"`
+		Upcoming json.RawMessage `json:"upcoming"`
 	}
 	b := e.a(t, "GET", "/api/admin/dashboard", "", 200)
-	json.Unmarshal(b, &d)
+	must(t, json.Unmarshal(b, &d))
 	if d.On != 2 || d.Off != 0 || d.Failures != 1 || len(d.Recent) != 3 || string(d.Upcoming) != "[]" || strings.Contains(string(b), `"log"`) {
 		t.Fatalf("%s", b)
 	}
@@ -597,4 +615,146 @@ func TestLogoutClearsSession(t *testing.T) {
 	if c := resp.Cookies(); len(c) != 1 || c[0].MaxAge >= 0 {
 		t.Fatalf("%+v", c)
 	}
+}
+
+func TestSessionExpires(t *testing.T) {
+	e := newAdminEnv(t)
+	e.login(t)
+	e.a(t, "GET", "/api/me", "", 200)
+	e.advance(7*24*time.Hour - time.Minute)
+	e.a(t, "GET", "/api/me", "", 200)
+	e.advance(2 * time.Minute)
+	e.a(t, "GET", "/api/me", "", 401)
+	e.a(t, "GET", "/api/admin/agents", "", 401)
+}
+
+func TestSessionBoundToPassword(t *testing.T) {
+	a1, err := auth.NewAdmin("admin", testPass, testSecret, true, nil)
+	must(t, err)
+	a2, err := auth.NewAdmin("admin", testPass+"-changed", testSecret, true, nil)
+	must(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/", nil)
+	a1.SetSession(rec, req)
+	req.AddCookie(rec.Result().Cookies()[0])
+	if !a1.Valid(req) || a2.Valid(req) {
+		t.Fatal("session must be valid only for the password it was issued under")
+	}
+}
+
+func TestRateLimitWindowExpires(t *testing.T) {
+	e := newAdminEnv(t)
+	for i := 0; i < 5; i++ {
+		resp := e.do("POST", "/api/login", `{"user":"admin","password":"wrong"}`, nil)
+		want(t, resp, 401)
+		resp.Body.Close()
+	}
+	resp := e.do("POST", "/api/login", `{"user":"admin","password":"wrong"}`, nil)
+	want(t, resp, 429)
+	resp.Body.Close()
+	e.advance(15*time.Minute + time.Second)
+	resp = e.do("POST", "/api/login", `{"user":"admin","password":"`+testPass+`"}`, nil)
+	want(t, resp, 200)
+	resp.Body.Close()
+}
+
+func TestRateLimitResetOnSuccess(t *testing.T) {
+	e := newAdminEnv(t)
+	for round := 0; round < 3; round++ {
+		for i := 0; i < 4; i++ {
+			resp := e.do("POST", "/api/login", `{"user":"admin","password":"wrong"}`, nil)
+			want(t, resp, 401)
+			resp.Body.Close()
+		}
+		resp := e.do("POST", "/api/login", `{"user":"admin","password":"`+testPass+`"}`, nil)
+		want(t, resp, 200)
+		resp.Body.Close()
+	}
+}
+
+func TestAgentTokenCannotUseAdminAPI(t *testing.T) {
+	e := newAdminEnv(t)
+	plain, hash := auth.NewAgentToken()
+	_, err := e.st.CreateAgent("a", hash)
+	must(t, err)
+	for _, p := range []string{"/api/admin/agents", "/api/admin/jobs", "/api/me"} {
+		resp := e.do("GET", p, "", nil, "Authorization", "Bearer "+plain)
+		want(t, resp, 401)
+		resp.Body.Close()
+	}
+}
+
+func TestSPATraversal(t *testing.T) {
+	e := newAdminEnv(t)
+	for _, p := range []string{"/../go.mod", "/%2e%2e/go.mod", "/..%2fgo.mod", "/a/../../go.mod", "/%2e%2e/%2e%2e/etc/passwd"} {
+		resp := e.do("GET", p, "", nil)
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == 200 && !strings.Contains(string(b), "spa") {
+			t.Fatalf("%s served %q", p, b)
+		}
+		if strings.Contains(string(b), "module ") {
+			t.Fatalf("%s leaked a file", p)
+		}
+	}
+}
+
+func TestLongPollReturnsOnServerContextCancel(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	must(t, err)
+	defer st.Close()
+	plain, hash := auth.NewAgentToken()
+	_, err = st.CreateAgent("a", hash)
+	must(t, err)
+	base, cancel := context.WithCancel(context.Background())
+	srv := httptest.NewUnstartedServer(NewRouter(Deps{Store: st, LongPoll: time.Minute, PollInterval: 10 * time.Millisecond}))
+	srv.Config.BaseContext = func(net.Listener) context.Context { return base }
+	srv.Start()
+	defer srv.Close()
+	req, _ := http.NewRequest("GET", srv.URL+"/api/agent/jobs/next", nil)
+	req.Header.Set("Authorization", "Bearer "+plain)
+	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != 204 || time.Since(start) > 5*time.Second {
+		t.Fatalf("status %d after %v", resp.StatusCode, time.Since(start))
+	}
+}
+
+func TestFinishHookTrackedByWaitGroup(t *testing.T) {
+	e := newEnv(t, 50*time.Millisecond)
+	st := e.st
+	var wg sync.WaitGroup
+	release := make(chan struct{})
+	ran := make(chan struct{})
+	h := NewRouter(Deps{Store: st, Now: func() time.Time { return t0 }, Hooks: &wg,
+		OnJobFinished: func(store.Job) { <-release; close(ran) }})
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	a, tok := e.agent(t, "hk")
+	j := e.job(t, a.ID, "c")
+	_, err := st.ClaimNextJob(a.ID, t0)
+	must(t, err)
+	req, _ := http.NewRequest("POST", srv.URL+"/api/agent/jobs/"+itoa(j.ID)+"/finish", strings.NewReader(`{"status":"failed","error":"x"}`))
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	must(t, err)
+	resp.Body.Close()
+	want(t, resp, 204)
+	waited := make(chan struct{})
+	go func() { wg.Wait(); close(waited) }()
+	select {
+	case <-waited:
+		t.Fatal("Wait returned while the hook was running")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the hook finished")
+	}
+	<-ran
 }

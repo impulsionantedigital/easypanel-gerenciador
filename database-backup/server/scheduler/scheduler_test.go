@@ -575,3 +575,19 @@ func TestRetentionLegacyUnverifiedNotCounted(t *testing.T) {
 		t.Fatalf("deleted %v", e.s3.deleted)
 	}
 }
+
+func TestRetentionCancelledStopsBeforeDelete(t *testing.T) {
+	e := newEnv(t)
+	j1 := e.finished(t, "success", t0.Add(1*time.Minute))
+	e.finished(t, "success", t0.Add(2*time.Minute))
+	j3 := e.finished(t, "success", t0.Add(3*time.Minute))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := e.sch.ApplyRetention(ctx, j3); err == nil {
+		t.Fatal("want ctx error")
+	}
+	g1, _ := e.st.GetJob(j1.ID)
+	if len(e.s3.deleted) != 0 || g1.DeletedAt != nil {
+		t.Fatalf("deleted=%v", e.s3.deleted)
+	}
+}

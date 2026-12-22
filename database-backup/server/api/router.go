@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -25,6 +26,7 @@ type Deps struct {
 	PublicURL     string // optional; used for CENTRAL_URL in the agent env block
 	Now           func() time.Time
 	OnJobFinished func(store.Job) // may be nil
+	Hooks         *sync.WaitGroup // optional: tracks in-flight OnJobFinished calls
 	LongPoll      time.Duration   // default 30s
 	PollInterval  time.Duration   // default 1s
 }

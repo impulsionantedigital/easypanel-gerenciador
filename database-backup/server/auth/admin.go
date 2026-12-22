@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,16 +34,17 @@ type Admin struct {
 	user, pass []byte
 	secret     []byte
 	now        func() time.Time
-	// TrustProxy makes ClientIP use the last X-Forwarded-For entry. Defaults to
-	// the TRUST_PROXY env (default true).
-	TrustProxy bool
+	// trustProxy makes ClientIP use the last X-Forwarded-For entry.
+	trustProxy bool
 
 	mu    sync.Mutex
 	fails map[string]*failEntry
 }
 
-// NewAdmin validates the credentials and secret strength.
-func NewAdmin(user, password, secret string, now func() time.Time) (*Admin, error) {
+// NewAdmin validates the credentials and secret strength. Sessions are signed
+// with a key derived from both secret and password, so changing the password
+// invalidates existing sessions.
+func NewAdmin(user, password, secret string, trustProxy bool, now func() time.Time) (*Admin, error) {
 	if user == "" {
 		return nil, errors.New("ADMIN_USER must not be empty")
 	}
@@ -57,19 +57,15 @@ func NewAdmin(user, password, secret string, now func() time.Time) (*Admin, erro
 	if now == nil {
 		now = time.Now
 	}
-	trust := true
-	if v := strings.TrimSpace(os.Getenv("TRUST_PROXY")); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			trust = b
-		}
-	}
-	return &Admin{user: []byte(user), pass: []byte(password), secret: []byte(secret), now: now,
-		TrustProxy: trust, fails: map[string]*failEntry{}}, nil
+	km := hmac.New(sha256.New, []byte(secret))
+	km.Write([]byte("session:" + password))
+	return &Admin{user: []byte(user), pass: []byte(password), secret: km.Sum(nil), now: now,
+		trustProxy: trustProxy, fails: map[string]*failEntry{}}, nil
 }
 
 // ClientIP returns the client address used for rate limiting.
 func (a *Admin) ClientIP(r *http.Request) string {
-	if a.TrustProxy {
+	if a.trustProxy {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			if ip := strings.TrimSpace(parts[len(parts)-1]); ip != "" {
@@ -97,29 +93,23 @@ func (a *Admin) CheckCredentials(user, password string) bool {
 	return u&p == 1
 }
 
-// Blocked reports whether ip exceeded the failed-login limit.
-func (a *Admin) Blocked(ip string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	e := a.fails[ip]
-	if e == nil {
-		return false
-	}
-	if a.now().Sub(e.first) >= failWindow {
-		delete(a.fails, ip)
-		return false
-	}
-	return e.count >= maxFailures
-}
-
-// RecordFailure counts a failed login for ip.
-func (a *Admin) RecordFailure(ip string) {
+// Attempt atomically counts a login attempt for ip and reports whether it may
+// proceed. At most maxFailures attempts are allowed per window unless
+// ResetFailures is called after a successful login; further attempts (even
+// with the right password) are refused until the window expires.
+func (a *Admin) Attempt(ip string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
-	if e := a.fails[ip]; e != nil && now.Sub(e.first) < failWindow {
-		e.count++
-		return
+	if e := a.fails[ip]; e != nil {
+		if now.Sub(e.first) < failWindow {
+			if e.count >= maxFailures {
+				return false
+			}
+			e.count++
+			return true
+		}
+		delete(a.fails, ip)
 	}
 	if len(a.fails) >= maxTracked {
 		for k, e := range a.fails {
@@ -127,7 +117,7 @@ func (a *Admin) RecordFailure(ip string) {
 				delete(a.fails, k)
 			}
 		}
-		for k := range a.fails { // still full: drop an arbitrary entry
+		for k := range a.fails { // still full: drop arbitrary entries
 			if len(a.fails) < maxTracked {
 				break
 			}
@@ -135,9 +125,10 @@ func (a *Admin) RecordFailure(ip string) {
 		}
 	}
 	a.fails[ip] = &failEntry{count: 1, first: now}
+	return true
 }
 
-// ResetFailures clears the counter for ip after a successful login.
+// ResetFailures clears the attempt counter for ip after a successful login.
 func (a *Admin) ResetFailures(ip string) {
 	a.mu.Lock()
 	delete(a.fails, ip)

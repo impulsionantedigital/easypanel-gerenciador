@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -70,7 +72,11 @@ func run() error {
 	if err != nil || selfRet < 1 {
 		return errors.New("SELF_BACKUP_RETENTION inválido: use um inteiro >= 1")
 	}
-	admin, err := auth.NewAdmin(os.Getenv("ADMIN_USER"), os.Getenv("ADMIN_PASSWORD"), os.Getenv("SESSION_SECRET"), time.Now)
+	trustProxy, err := strconv.ParseBool(getenv("TRUST_PROXY", "true"))
+	if err != nil {
+		return errors.New("TRUST_PROXY inválido: use true ou false")
+	}
+	admin, err := auth.NewAdmin(os.Getenv("ADMIN_USER"), os.Getenv("ADMIN_PASSWORD"), os.Getenv("SESSION_SECRET"), trustProxy, time.Now)
 	if err != nil {
 		return err
 	}
@@ -103,25 +109,27 @@ func run() error {
 	if err := sch.Reload(); err != nil {
 		return fmt.Errorf("scheduler: %w", err)
 	}
+	schCtx, schCancel := context.WithCancel(context.Background())
+	defer schCancel()
 	schDone := make(chan struct{})
 	go func() {
 		defer close(schDone)
-		sch.Start(ctx)
+		sch.Start(schCtx)
 	}()
 
+	hooks := newHooks(context.Background(), sch.ApplyRetention)
 	handler := api.NewRouter(api.Deps{
 		Store: st, Admin: admin, Scheduler: sch, S3: s3, Web: web.FS,
-		PublicURL: os.Getenv("PUBLIC_URL"),
-		OnJobFinished: func(j store.Job) {
-			rctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-			if err := sch.ApplyRetention(rctx, j); err != nil {
-				slog.Error("retention", "job", j.ID, "err", err)
-			}
-		},
+		PublicURL: os.Getenv("PUBLIC_URL"), Hooks: &hooks.wg,
+		OnJobFinished: hooks.onFinished,
 	})
+	// baseCtx is the parent of every request context: cancelling it at shutdown
+	// makes the agent long-polls return at once.
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
 	srv := &http.Server{
 		Addr: getenv("LISTEN_ADDR", ":8080"), Handler: handler,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
 		IdleTimeout: 120 * time.Second,
 	}
@@ -129,17 +137,66 @@ func run() error {
 	go func() { errc <- srv.ListenAndServe() }()
 	slog.Info("server started", "addr", srv.Addr, "data_dir", dataDir, "tz", loc.String())
 
+	var runErr error
 	select {
-	case err := <-errc:
-		stop()
-		<-schDone
-		return err
+	case runErr = <-errc:
 	case <-ctx.Done():
+		slog.Info("shutting down")
+		baseCancel() // release long-polls
+		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := srv.Shutdown(sctx); err != nil {
+			runErr = err
+		}
+		cancel()
 	}
-	slog.Info("shutting down")
-	sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	err = srv.Shutdown(sctx)
+	// HTTP is stopped; now the scheduler, then in-flight finish hooks, and only
+	// then (deferred) the store.
+	schCancel()
 	<-schDone
-	return err
+	hooks.shutdown(60*time.Second, 5*time.Second)
+	return runErr
+}
+
+// hooks runs the post-finish retention work and lets shutdown wait for it.
+type hooks struct {
+	wg     sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	apply  func(context.Context, store.Job) error
+}
+
+func newHooks(parent context.Context, apply func(context.Context, store.Job) error) *hooks {
+	ctx, cancel := context.WithCancel(parent)
+	return &hooks{ctx: ctx, cancel: cancel, apply: apply}
+}
+
+// onFinished is called by the API in its own goroutine (already counted in wg).
+func (h *hooks) onFinished(j store.Job) {
+	rctx, cancel := context.WithTimeout(h.ctx, 5*time.Minute)
+	defer cancel()
+	if err := h.apply(rctx, j); err != nil {
+		slog.Error("retention", "job", j.ID, "err", err)
+	}
+}
+
+// shutdown waits up to grace for running hooks; then it cancels them (they stop
+// before the next S3 delete) and waits up to cancelWait more. It reports
+// whether every hook finished.
+func (h *hooks) shutdown(grace, cancelWait time.Duration) bool {
+	done := make(chan struct{})
+	go func() { h.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(grace):
+	}
+	slog.Warn("shutdown: cancelling in-flight retention")
+	h.cancel()
+	select {
+	case <-done:
+		return true
+	case <-time.After(cancelWait):
+		slog.Error("shutdown: retention did not stop in time")
+		return false
+	}
 }

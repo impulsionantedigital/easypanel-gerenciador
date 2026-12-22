@@ -174,12 +174,11 @@ func (a *adminAPI) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := a.Admin.ClientIP(r)
-	if a.Admin.Blocked(ip) {
+	if !a.Admin.Attempt(ip) {
 		writeErr(w, http.StatusTooManyRequests, "muitas tentativas; tente novamente em 15 minutos")
 		return
 	}
 	if !a.Admin.CheckCredentials(raw.User, raw.Password) {
-		a.Admin.RecordFailure(ip)
 		slog.Warn("admin login failed", "ip", ip)
 		writeErr(w, http.StatusUnauthorized, "usuário ou senha inválidos")
 		return
@@ -453,12 +452,20 @@ func (a *adminAPI) updateTarget(w http.ResponseWriter, r *http.Request) {
 		adminErr(w, "update target", err)
 		return
 	}
-	if err := a.Scheduler.Reload(); err != nil {
-		adminErr(w, "scheduler reload", err)
+	names, err := a.agentNames()
+	if err != nil {
+		adminErr(w, "agent names", err)
 		return
 	}
-	names, _ := a.agentNames()
-	writeJSON(w, http.StatusOK, toTargetDTO(t, names[t.AgentID]))
+	resp := struct {
+		targetDTO
+		Warning string `json:"warning,omitempty"`
+	}{targetDTO: toTargetDTO(t, names[t.AgentID])}
+	if err := a.Scheduler.Reload(); err != nil {
+		slog.Error("admin api: scheduler reload after target update", "target", t.ID, "err", err)
+		resp.Warning = "alteração salva, mas o agendador não pôde ser recarregado; reinicie o servidor"
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (a *adminAPI) runTarget(w http.ResponseWriter, r *http.Request) {
@@ -588,7 +595,11 @@ func (a *adminAPI) getJob(w http.ResponseWriter, r *http.Request) {
 		adminErr(w, "get job", err)
 		return
 	}
-	names, _ := a.agentNames()
+	names, err := a.agentNames()
+	if err != nil {
+		adminErr(w, "agent names", err)
+		return
+	}
 	writeJSON(w, http.StatusOK, toJobDTO(j, names[j.AgentID], true))
 }
 
@@ -627,6 +638,9 @@ func (a *adminAPI) download(w http.ResponseWriter, r *http.Request) {
 func validRestoreDBName(name string, typ protocol.DBType) error {
 	if name == "" || utf8.RuneCountInString(name) > 64 {
 		return errors.New("nome do banco deve ter de 1 a 64 caracteres")
+	}
+	if name != strings.TrimSpace(name) {
+		return errors.New("nome do banco não pode ter espaços no início ou no fim")
 	}
 	if strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return errors.New("nome do banco contém caracteres de controle")
@@ -735,7 +749,7 @@ func (a *adminAPI) restore(w http.ResponseWriter, r *http.Request) {
 	}
 	j, err := a.Store.CreateJob(store.Job{
 		Kind: protocol.JobRestore, AgentID: ag.ID, Connection: in.Connection, Database: in.Database,
-		S3Key: src.S3Key, Sha256: src.Sha256, Status: store.StatusPending, Trigger: "manual", CreatedAt: a.Now(),
+		S3Key: src.S3Key, Sha256: src.Sha256, Status: store.StatusPending, Trigger: scheduler.TriggerManual, CreatedAt: a.Now(),
 	})
 	if err != nil {
 		adminErr(w, "create restore", err)
@@ -799,8 +813,12 @@ func (a *adminAPI) dashboard(w http.ResponseWriter, r *http.Request) {
 	up := []upcomingDTO{}
 	for _, u := range a.Scheduler.Upcoming(10) {
 		t, err := a.Store.GetTarget(u.TargetID)
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			continue
+		}
+		if err != nil {
+			adminErr(w, "dashboard", err)
+			return
 		}
 		up = append(up, upcomingDTO{TargetID: u.TargetID, At: u.At.UTC(), AgentName: names[t.AgentID],
 			Connection: t.Connection, Database: t.Database})

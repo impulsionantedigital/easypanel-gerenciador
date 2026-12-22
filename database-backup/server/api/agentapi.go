@@ -139,6 +139,7 @@ func (a *agentAPI) nextJob(w http.ResponseWriter, r *http.Request) {
 	defer tick.Stop()
 	for {
 		if r.Context().Err() != nil {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		j, err := a.Store.ClaimNextJob(ag.ID, a.Now())
@@ -155,6 +156,7 @@ func (a *agentAPI) nextJob(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-r.Context().Done():
+			w.WriteHeader(http.StatusNoContent)
 			return
 		case <-deadline.C:
 			w.WriteHeader(http.StatusNoContent)
@@ -210,7 +212,13 @@ func (a *agentAPI) finishJob(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			slog.Error("agent api: reread finished job", "job", id, "err", err)
 		} else {
+			if a.Hooks != nil {
+				a.Hooks.Add(1) // before returning, so a shutdown Wait cannot miss it
+			}
 			go func() {
+				if a.Hooks != nil {
+					defer a.Hooks.Done()
+				}
 				defer func() {
 					if p := recover(); p != nil {
 						slog.Error("agent api: OnJobFinished panic", "job", id, "panic", p)
