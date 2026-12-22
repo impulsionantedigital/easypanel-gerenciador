@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ type fakeClient struct {
 	dumpErr    error
 	dumpStderr string
 	dumpWait   bool // block until ctx is cancelled after writing
+	dumpPanic  bool
 
 	events       []string
 	restored     []byte
@@ -49,6 +51,9 @@ func (f *fakeClient) Dump(ctx context.Context, db string, w io.Writer, stderr io
 	}
 	if f.dumpStderr != "" {
 		io.WriteString(stderr, f.dumpStderr)
+	}
+	if f.dumpPanic {
+		panic("dump panic")
 	}
 	if f.dumpWait {
 		<-ctx.Done()
@@ -80,6 +85,25 @@ func (f *fakeClient) Restore(ctx context.Context, db string, r io.Reader, stderr
 		io.WriteString(stderr, "restore stderr")
 	}
 	return f.restoreErr
+}
+
+// incompressible returns n pseudo-random bytes (fixed seed) so gzip cannot shrink
+// them and the upload crosses the 16 MiB multipart part size.
+func incompressible(n int) []byte {
+	b := make([]byte, n)
+	rand.New(rand.NewSource(42)).Read(b)
+	return b
+}
+
+func assertNoUpload(t *testing.T, r *Runner, key string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, err := r.Store.Head(ctx, key); !errors.Is(err, s3store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+	if ups, err := r.Store.ListMultipartUploads(ctx, key); err != nil || len(ups) != 0 {
+		t.Fatalf("leaked multipart uploads: %v (err %v)", ups, err)
+	}
 }
 
 func newStore(t *testing.T) *s3store.Store {
@@ -163,10 +187,10 @@ func TestBackupSuccess(t *testing.T) {
 	if size != fin.SizeBytes {
 		t.Fatalf("size %d != %d", size, fin.SizeBytes)
 	}
-	if meta["Db-Version"] != "99.1" && meta["db-version"] != "99.1" {
+	if meta["db-version"] != "99.1" {
 		t.Fatalf("meta missing db-version: %v", meta)
 	}
-	if meta["Database"] != "my-app" && meta["database"] != "my-app" {
+	if meta["database"] != "my-app" {
 		t.Fatalf("meta missing database: %v", meta)
 	}
 	rc, err := r.Store.Download(ctx, key)
@@ -193,10 +217,7 @@ func TestBackupSuccess(t *testing.T) {
 
 func TestBackupDumpFailsMidway(t *testing.T) {
 	ctx := context.Background()
-	big := make([]byte, 1<<20)
-	for i := range big {
-		big[i] = byte(i*7 + i>>8)
-	}
+	big := incompressible(20 << 20)
 	fc := &fakeClient{dumpData: big, dumpErr: errors.New("boom"), dumpStderr: "access denied"}
 	r, _ := newRunner(t, fc)
 	key := uniqueKey(t)
@@ -209,13 +230,11 @@ func TestBackupDumpFailsMidway(t *testing.T) {
 	if !strings.Contains(lc.String(), "access denied") {
 		t.Fatalf("log: %q", lc.String())
 	}
-	if _, _, err := r.Store.Head(ctx, key); !errors.Is(err, s3store.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got %v", err)
-	}
+	assertNoUpload(t, r, key)
 }
 
 func TestBackupCancelled(t *testing.T) {
-	fc := &fakeClient{dumpData: []byte("partial"), dumpWait: true}
+	fc := &fakeClient{dumpData: incompressible(20 << 20), dumpWait: true}
 	r, _ := newRunner(t, fc)
 	key := uniqueKey(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -225,9 +244,61 @@ func TestBackupCancelled(t *testing.T) {
 	if fin.Status != protocol.StatusFailed {
 		t.Fatalf("finish: %+v", fin)
 	}
-	if _, _, err := r.Store.Head(context.Background(), key); !errors.Is(err, s3store.ErrNotFound) {
-		t.Fatalf("expected ErrNotFound, got %v", err)
+	assertNoUpload(t, r, key)
+}
+
+func TestBackupUploadFails(t *testing.T) {
+	fc := &fakeClient{dumpData: incompressible(20 << 20)}
+	r, _ := newRunner(t, fc)
+	bad, err := s3store.New(context.Background(), s3store.Config{
+		Bucket: "no-such-bucket", Region: "us-east-1", AccessKey: "minioadmin", SecretKey: "secret123",
+		Endpoint: "http://" + testenv.MinIOEndpoint(),
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	r.Store = bad
+	lc := &logCollector{}
+	done := make(chan protocol.JobFinish, 1)
+	go func() {
+		done <- r.Run(context.Background(), protocol.Job{ID: 4, Kind: protocol.JobBackup, Connection: "c1", Database: "d", S3Key: "k.sql.gz"}, lc.sink)
+	}()
+	select {
+	case fin := <-done:
+		if fin.Status != protocol.StatusFailed || !strings.Contains(fin.Error, "upload") || strings.Contains(fin.Error, "dump falhou") {
+			t.Fatalf("finish: %+v", fin)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run deadlocked after upload failure")
+	}
+}
+
+func TestBackupDumpPanics(t *testing.T) {
+	fc := &fakeClient{dumpData: []byte("x"), dumpPanic: true}
+	r, _ := newRunner(t, fc)
+	key := uniqueKey(t)
+	fin := r.Run(context.Background(), protocol.Job{Kind: protocol.JobBackup, Connection: "c1", Database: "d", S3Key: key}, (&logCollector{}).sink)
+	if fin.Status != protocol.StatusFailed || !strings.Contains(fin.Error, "pânico") {
+		t.Fatalf("finish: %+v", fin)
+	}
+	assertNoUpload(t, r, key)
+}
+
+func TestRestoreNotGzipDoesNotRecreate(t *testing.T) {
+	fc := &fakeClient{}
+	r, tmp := newRunner(t, fc)
+	key := uniqueKey(t)
+	data := []byte("this is plain text, not gzip")
+	putObject(t, r, key, data)
+	fin := r.Run(context.Background(), protocol.Job{Kind: protocol.JobRestore, Connection: "c1", Database: "d",
+		S3Key: key, Sha256: sum(data)}, (&logCollector{}).sink)
+	if fin.Status != protocol.StatusFailed || !strings.Contains(fin.Error, "gzip") {
+		t.Fatalf("finish: %+v", fin)
+	}
+	if len(fc.events) != 0 {
+		t.Fatalf("Recreate must not be called: %v", fc.events)
+	}
+	assertTempEmpty(t, tmp)
 }
 
 func TestUnknownConnection(t *testing.T) {

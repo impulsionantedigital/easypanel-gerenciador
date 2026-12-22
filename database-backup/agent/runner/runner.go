@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/dbclient"
@@ -79,31 +80,52 @@ func (r *Runner) backup(ctx context.Context, client dbclient.Client, job protoco
 	h := sha256.New()
 	zw := gzip.NewWriter(io.MultiWriter(pw, h))
 
-	dumpDone := make(chan error, 1)
+	type dumpResult struct {
+		err     error
+		genuine bool // dump failed on its own, not as a consequence of a failed upload
+	}
+	var uploadFailed atomic.Bool
+	dumpDone := make(chan dumpResult, 1)
 	go func() {
-		err := client.Dump(ctx, job.Database, zw, lb)
-		if err == nil {
-			err = zw.Close()
-		}
+		var err error
+		func() {
+			defer func() {
+				if p := recover(); p != nil {
+					err = fmt.Errorf("pânico no dump: %v", p)
+				}
+			}()
+			err = client.Dump(ctx, job.Database, zw, lb)
+			if err == nil {
+				err = zw.Close()
+			}
+		}()
+		res := dumpResult{err: err, genuine: err != nil && !uploadFailed.Load()}
 		if err != nil {
 			pw.CloseWithError(err) // makes the upload abort
 		} else {
 			pw.Close()
 		}
-		dumpDone <- err
+		dumpDone <- res
 	}()
 
 	size, upErr := r.Store.Upload(ctx, job.S3Key, pr, meta)
 	if upErr != nil {
+		uploadFailed.Store(true)
 		cancel()
 		pr.CloseWithError(upErr) // unblock a dump stuck writing
 	}
-	dumpErr := <-dumpDone
+	dump := <-dumpDone
+	if upErr != nil && dump.err != nil {
+		fmt.Fprintf(lb, "Erro no dump: %v\n", dump.err)
+		fmt.Fprintf(lb, "Erro no upload: %v\n", upErr)
+	}
 	switch {
-	case dumpErr != nil:
-		return failed(lb, fmt.Errorf("dump falhou: %w", dumpErr))
+	case dump.genuine:
+		return failed(lb, fmt.Errorf("dump falhou: %w", dump.err))
 	case upErr != nil:
 		return failed(lb, fmt.Errorf("upload para o S3 falhou: %w", upErr))
+	case dump.err != nil:
+		return failed(lb, fmt.Errorf("dump falhou: %w", dump.err))
 	case ctx.Err() != nil:
 		return failed(lb, ctx.Err())
 	}
@@ -145,11 +167,7 @@ func (r *Runner) restore(ctx context.Context, client dbclient.Client, job protoc
 	}
 	fmt.Fprintf(lb, "Integridade verificada.\n")
 
-	fmt.Fprintf(lb, "Recriando o banco %q...\n", job.Database)
-	if err := client.Recreate(ctx, job.Database); err != nil {
-		return failed(lb, fmt.Errorf("recriar banco falhou: %w", err))
-	}
-
+	// Validate the gzip header before the destructive step.
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return failed(lb, fmt.Errorf("reabrir arquivo temporário: %w", err))
 	}
@@ -158,6 +176,11 @@ func (r *Runner) restore(ctx context.Context, client dbclient.Client, job protoc
 		return failed(lb, fmt.Errorf("arquivo gzip inválido: %w", err))
 	}
 	defer zr.Close()
+
+	fmt.Fprintf(lb, "Recriando o banco %q...\n", job.Database)
+	if err := client.Recreate(ctx, job.Database); err != nil {
+		return failed(lb, fmt.Errorf("recriar banco falhou: %w", err))
+	}
 	fmt.Fprintf(lb, "Restaurando dados...\n")
 	if err := client.Restore(ctx, job.Database, zr, lb); err != nil {
 		return failed(lb, fmt.Errorf("restore falhou: %w", err))

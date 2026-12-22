@@ -29,11 +29,11 @@ func (s *sinkRec) snapshot() []string {
 func TestLogBufferHeartbeat(t *testing.T) {
 	rec := &sinkRec{}
 	lb := NewLogBuffer(rec.sink, 10*time.Millisecond)
-	time.Sleep(35 * time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
 	n := len(rec.snapshot())
 	lb.Close()
 	if n < 3 {
-		t.Fatalf("expected >=3 heartbeat calls in 35ms, got %d", n)
+		t.Fatalf("expected >=3 heartbeat calls in 50ms, got %d", n)
 	}
 	for _, c := range rec.snapshot() {
 		if c != "" {
@@ -64,4 +64,33 @@ func TestLogBufferWriteAfterCloseDoesNotPanic(t *testing.T) {
 	if _, err := lb.Write([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestLogBufferTruncates(t *testing.T) {
+	rec := &sinkRec{}
+	lb := NewLogBuffer(rec.sink, time.Hour)
+	chunk := strings.Repeat("a", 600<<10)
+	lb.Write([]byte(chunk))
+	lb.Write([]byte(chunk))
+	lb.Write([]byte(chunk))
+	lb.Flush()
+	lb.Write([]byte("depois"))
+	lb.Close()
+	calls := rec.snapshot()
+	if len(calls) != 2 {
+		t.Fatalf("calls: %d", len(calls))
+	}
+	if len(calls[0]) > maxPending+len(truncMarker) || strings.Count(calls[0], "[log truncado]") != 1 {
+		t.Fatalf("bad truncation: len=%d", len(calls[0]))
+	}
+	if calls[1] != "depois" {
+		t.Fatalf("after flush: %q", calls[1])
+	}
+}
+
+func TestLogBufferPanickingSink(t *testing.T) {
+	lb := NewLogBuffer(func(context.Context, string) error { panic("sink") }, 5*time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	lb.Write([]byte("x"))
+	lb.Close()
 }

@@ -91,9 +91,41 @@ func (s *Store) Upload(ctx context.Context, key string, r io.Reader, meta map[st
 		Metadata: meta,
 	})
 	if err != nil {
+		// The SDK aborts with the caller's context, which fails when that
+		// context was cancelled; abort again with a fresh one so no parts leak.
+		s.abortStale(key)
 		return 0, err
 	}
 	return cr.n, nil
+}
+
+// abortStale aborts any in-progress multipart uploads for exactly key.
+func (s *Store) abortStale(key string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := s.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: &s.bucket, Prefix: &key})
+	if err != nil {
+		return
+	}
+	for _, u := range out.Uploads {
+		if aws.ToString(u.Key) == key {
+			_, _ = s.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+				Bucket: &s.bucket, Key: &key, UploadId: u.UploadId})
+		}
+	}
+}
+
+// ListMultipartUploads returns the keys of in-progress multipart uploads under prefix.
+func (s *Store) ListMultipartUploads(ctx context.Context, prefix string) ([]string, error) {
+	out, err := s.client.ListMultipartUploads(ctx, &s3.ListMultipartUploadsInput{Bucket: &s.bucket, Prefix: &prefix})
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for _, u := range out.Uploads {
+		keys = append(keys, aws.ToString(u.Key))
+	}
+	return keys, nil
 }
 
 type countReader struct {

@@ -92,6 +92,32 @@ func TestUploadAbortOnReaderError(t *testing.T) {
 	if _, _, err := s.Head(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Head err = %v, want ErrNotFound", err)
 	}
+	if ups, err := s.ListMultipartUploads(ctx, key); err != nil || len(ups) != 0 {
+		t.Fatalf("leaked multipart uploads: %v (err %v)", ups, err)
+	}
+}
+
+func TestUploadAbortOnContextCancel(t *testing.T) {
+	s := newTestStore(t)
+	key := "it/abort-ctx-" + time.Now().Format("150405.000")
+	ctx, cancel := context.WithCancel(context.Background())
+	pr, pw := io.Pipe()
+	go func() {
+		pw.Write(randBytes(t, 17<<20))
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		pw.CloseWithError(errors.New("cancelled"))
+	}()
+	if _, err := s.Upload(ctx, key, pr, nil); err == nil {
+		t.Fatal("expected error")
+	}
+	bg := context.Background()
+	if _, _, err := s.Head(bg, key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Head err = %v, want ErrNotFound", err)
+	}
+	if ups, err := s.ListMultipartUploads(bg, key); err != nil || len(ups) != 0 {
+		t.Fatalf("leaked multipart uploads: %v (err %v)", ups, err)
+	}
 }
 
 func TestPresignGet(t *testing.T) {
