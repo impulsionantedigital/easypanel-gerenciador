@@ -5,6 +5,6 @@ RUN apt-get update \
  && curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /usr/share/keyrings/pgdg.gpg \
  && echo "deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends postgresql-client-17 default-mysql-client \
+ && apt-get install -y --no-install-recommends postgresql-client-18 default-mysql-client \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src

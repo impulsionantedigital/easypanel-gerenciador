@@ -2,11 +2,15 @@ package dbclient
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/config"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
 )
 
 const setLine = "SET transaction_timeout = 0;\n"
@@ -95,5 +99,39 @@ func TestEnvAllowlist(t *testing.T) {
 func TestConninfo(t *testing.T) {
 	if got := conninfo(`a'b\c`); got != `dbname='a\'b\\c'` {
 		t.Errorf("got %s", got)
+	}
+}
+
+// Recreate must block new connections and drop in ONE psql session, so a
+// reconnecting app cannot slip in between terminate and drop.
+func TestRecreateSingleSessionBlocksConnections(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "calls")
+	script := "#!/bin/sh\necho CALL >> " + log + "\ncat >> " + log + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "psql"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	cl, err := New(config.DBConn{Name: "t", Type: protocol.DBPostgres, Host: "h", Port: 5432, User: "u", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.Recreate(context.Background(), `we"ird'db`); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(log)
+	got := string(b)
+	if n := strings.Count(got, "CALL"); n != 1 {
+		t.Fatalf("psql invoked %d times, want 1:\n%s", n, got)
+	}
+	iAllow := strings.Index(got, "ALLOW_CONNECTIONS false")
+	iTerm := strings.Index(got, "pg_terminate_backend")
+	iDrop := strings.Index(got, `DROP DATABASE IF EXISTS "we""ird'db" WITH (FORCE)`)
+	iCreate := strings.Index(got, `CREATE DATABASE "we""ird'db"`)
+	if iAllow < 0 || iTerm < iAllow || iDrop < iTerm || iCreate < iDrop {
+		t.Fatalf("wrong statement order (%d %d %d %d):\n%s", iAllow, iTerm, iDrop, iCreate, got)
+	}
+	if !strings.Contains(got, `datname = 'we"ird''db'`) {
+		t.Errorf("literal not escaped:\n%s", got)
 	}
 }

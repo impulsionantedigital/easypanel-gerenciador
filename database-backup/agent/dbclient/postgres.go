@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/agent/config"
 )
@@ -120,19 +121,36 @@ func (h *headerFilter) flush() error {
 	return err
 }
 
+// Recreate drops and recreates db in one psql session. New connections are
+// blocked first (ALLOW_CONNECTIONS false) so reconnecting application pools
+// cannot slip in between the terminate and the DROP; DROP ... WITH (FORCE)
+// (PostgreSQL 13+) then terminates whatever is left.
 func (p *postgres) Recreate(ctx context.Context, db string) error {
 	if err := checkName(db); err != nil {
 		return err
 	}
-	steps := []string{
-		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = " + quoteLiteral(db) + " AND pid <> pg_backend_pid()",
-		"DROP DATABASE IF EXISTS " + quoteIdent(db),
-		"CREATE DATABASE " + quoteIdent(db),
+	script := "SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS false', datname) FROM pg_database WHERE datname = " + quoteLiteral(db) + " \\gexec\n" +
+		"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = " + quoteLiteral(db) + " AND pid <> pg_backend_pid();\n" +
+		"DROP DATABASE IF EXISTS " + quoteIdent(db) + " WITH (FORCE);\n" +
+		"CREATE DATABASE " + quoteIdent(db) + ";\n"
+	if err := p.script(ctx, script); err != nil {
+		// Do not leave the database closed to connections if the drop failed.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		_ = p.script(rctx, "SELECT format('ALTER DATABASE %I ALLOW_CONNECTIONS true', datname) FROM pg_database WHERE datname = "+quoteLiteral(db)+" \\gexec\n")
+		return err
 	}
-	for _, s := range steps {
-		if _, err := p.query(ctx, "postgres", s); err != nil {
-			return err
-		}
+	return nil
+}
+
+// script feeds sql to a single psql session on the postgres database.
+func (p *postgres) script(ctx context.Context, sql string) error {
+	args := append([]string{"-q", "-At", "-v", "ON_ERROR_STOP=1"}, p.connArgs("postgres")...)
+	cmd := p.cmd(ctx, "psql", args...)
+	var errb bytes.Buffer
+	cmd.Stdin, cmd.Stderr = strings.NewReader(sql), &errb
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("psql: %w: %s", err, strings.TrimSpace(errb.String()))
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ var pgTargets = []struct {
 }{
 	{"pg14", testenv.PG14},
 	{"pg17", testenv.PG17},
+	{"pg18", testenv.PG18},
 }
 
 func pgConn(t *testing.T, addr, password string) config.DBConn {
@@ -125,6 +127,45 @@ func TestPostgresRecreateWithActiveConnection(t *testing.T) {
 			if err := cl.Recreate(ctx, db); err != nil {
 				t.Fatalf("recreate with active connection: %v", err)
 			}
+			if got := psql(t, c, db, `SELECT 1`); got != "1" {
+				t.Errorf("db not usable after recreate: %q", got)
+			}
+		})
+	}
+}
+
+// An application pool that reconnects immediately must not defeat Recreate.
+func TestPostgresRecreateWithReconnectingClients(t *testing.T) {
+	for _, tg := range pgTargets {
+		t.Run(tg.name, func(t *testing.T) {
+			ctx, stop := context.WithCancel(context.Background())
+			c := pgConn(t, tg.addr(), "secret")
+			cl, _ := New(c)
+			db := uniqueName("Pool-DB")
+			newDB(t, c, db)
+
+			var wg sync.WaitGroup
+			t.Cleanup(func() { stop(); wg.Wait() })
+			for i := 0; i < 24; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for ctx.Err() == nil {
+						cmd := exec.CommandContext(ctx, "psql", "-q", "-h", c.Host, "-p", strconv.Itoa(c.Port), "-U", c.User, "-d", conninfo(db), "-c", "SELECT pg_sleep(0.05)")
+						cmd.Env = append(os.Environ(), "PGPASSWORD="+c.Password)
+						_ = cmd.Run()
+					}
+				}()
+			}
+			time.Sleep(time.Second)
+			for i := 0; i < 10; i++ {
+				if err := cl.Recreate(context.Background(), db); err != nil {
+					t.Fatalf("recreate #%d with reconnecting clients: %v", i, err)
+				}
+			}
+			stop()
+			wg.Wait()
+			// the database must accept connections again after the recreate
 			if got := psql(t, c, db, `SELECT 1`); got != "1" {
 				t.Errorf("db not usable after recreate: %q", got)
 			}
