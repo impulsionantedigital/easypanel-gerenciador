@@ -19,13 +19,26 @@ func (s *Scheduler) ApplyRetention(ctx context.Context, j store.Job) error {
 	}
 	// Only prune once the new backup is verified in S3.
 	_, size, err := s.s3.Head(ctx, j.S3Key)
+	if err != nil && !errors.Is(err, s3store.ErrNotFound) {
+		log.Printf("scheduler: retention skipped for job %d: head %s: %v", j.ID, j.S3Key, err) // transient
+		return nil
+	}
+	reason := ""
 	switch {
 	case err != nil:
-		log.Printf("scheduler: retention skipped for job %d: head %s: %v", j.ID, j.S3Key, err)
-		return nil
-	case size <= 0 || size != j.SizeBytes || j.Sha256 == "":
-		log.Printf("scheduler: retention skipped for job %d: unverified backup (size=%d reported=%d sha256 set=%t)",
-			j.ID, size, j.SizeBytes, j.Sha256 != "")
+		reason = "objeto ausente"
+	case size <= 0:
+		reason = "objeto vazio"
+	case size != j.SizeBytes:
+		reason = fmt.Sprintf("tamanho divergente (S3=%d, reportado=%d)", size, j.SizeBytes)
+	case j.Sha256 == "":
+		reason = "sha256 ausente"
+	}
+	if reason != "" {
+		log.Printf("scheduler: retention skipped for job %d: %s", j.ID, reason)
+		if err := s.st.FailUnverified(j.ID, reason, s.now()); err != nil {
+			log.Printf("scheduler: mark job %d unverified: %v", j.ID, err)
+		}
 		return nil
 	}
 	t, err := s.st.GetTarget(*j.TargetID)
@@ -40,10 +53,21 @@ func (s *Scheduler) ApplyRetention(ctx context.Context, j store.Job) error {
 	if err != nil {
 		return fmt.Errorf("retention: %w", err)
 	}
-	if len(jobs) <= keep {
+	// Count only verified backups (sha256 and size known) toward keep; j is
+	// always counted. Nothing is deleted unless keep such backups exist.
+	cutoff := -1
+	for n, i := 0, 0; i < len(jobs); i++ {
+		if jobs[i].ID == j.ID || (jobs[i].Sha256 != "" && jobs[i].SizeBytes > 0) {
+			if n++; n == keep {
+				cutoff = i
+				break
+			}
+		}
+	}
+	if cutoff < 0 {
 		return nil
 	}
-	for _, old := range jobs[keep:] {
+	for _, old := range jobs[cutoff+1:] {
 		if old.ID == j.ID {
 			continue
 		}

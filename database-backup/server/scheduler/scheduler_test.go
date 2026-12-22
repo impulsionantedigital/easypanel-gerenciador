@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -489,5 +490,88 @@ func TestPruneSelfBackupsSafety(t *testing.T) {
 	}
 	if !got["_central/2026-12-18.db.gz"] || !got["_central/2026-12-19.db.gz"] || got["_central/2099-01-01.db.gz"] {
 		t.Fatalf("deleted=%v", e.s3.deleted)
+	}
+}
+
+func TestRetentionDefinitiveFailureFailsJob(t *testing.T) {
+	e := newEnv(t)
+	e.finished(t, "success", t0.Add(1*time.Minute))
+	e.finished(t, "success", t0.Add(2*time.Minute))
+	j := e.finished(t, "success", t0.Add(3*time.Minute))
+	delete(e.s3.sizes, j.S3Key)
+	if err := e.sch.ApplyRetention(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := e.st.GetJob(j.ID)
+	if g.Status != store.StatusFailed || !strings.Contains(g.Error, "backup não verificado no S3") {
+		t.Errorf("job %s %q", g.Status, g.Error)
+	}
+	sb, _ := e.st.SuccessfulBackups(e.target.ID)
+	for _, b := range sb {
+		if b.ID == j.ID {
+			t.Error("failed job still in SuccessfulBackups")
+		}
+	}
+	if len(e.s3.deleted) != 0 {
+		t.Errorf("deleted %v", e.s3.deleted)
+	}
+}
+
+type headErrS3 struct{ *fakeS3 }
+
+func (headErrS3) Head(context.Context, string) (map[string]string, int64, error) {
+	return nil, 0, errors.New("timeout")
+}
+
+func TestRetentionTransientHeadErrorKeepsJob(t *testing.T) {
+	e := newEnv(t)
+	e.finished(t, "success", t0.Add(1*time.Minute))
+	e.finished(t, "success", t0.Add(2*time.Minute))
+	j := e.finished(t, "success", t0.Add(3*time.Minute))
+	e.sch.s3 = headErrS3{e.s3}
+	if err := e.sch.ApplyRetention(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := e.st.GetJob(j.ID); g.Status != store.StatusSuccess {
+		t.Errorf("status %s", g.Status)
+	}
+	if len(e.s3.deleted) != 0 {
+		t.Errorf("deleted %v", e.s3.deleted)
+	}
+}
+
+func TestRetentionLegacyUnverifiedNotCounted(t *testing.T) {
+	e := newEnv(t) // retention 2
+	tid := e.target.ID
+	legacy := func(at time.Time) store.Job {
+		j, err := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup,
+			Connection: "main", Database: "d", S3Key: "legacy/" + at.Format("150405"), CreatedAt: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.st.ClaimNextJob(e.agent.ID, at)
+		e.st.FinishJob(e.agent.ID, j.ID, protocol.JobFinish{Status: "success"}, at) // no sha/size
+		return j
+	}
+	l1 := legacy(t0.Add(1 * time.Minute))
+	l2 := legacy(t0.Add(2 * time.Minute))
+	j := e.finished(t, "success", t0.Add(3*time.Minute))
+	// only one verified backup exists (j) < keep(2): nothing may be deleted
+	if err := e.sch.ApplyRetention(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.s3.deleted) != 0 {
+		t.Fatalf("deleted %v", e.s3.deleted)
+	}
+	// with a second verified backup, older legacy ones are deleted
+	e.finished(t, "success", t0.Add(4*time.Minute))
+	_ = l1
+	_ = l2
+	last, _ := e.st.GetJob(j.ID + 1)
+	if err := e.sch.ApplyRetention(context.Background(), last); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.s3.deleted) != 2 {
+		t.Fatalf("deleted %v", e.s3.deleted)
 	}
 }

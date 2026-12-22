@@ -343,3 +343,20 @@ func (s *Store) MarkDeleted(id int64, now time.Time) error {
 	res, err := s.db.Exec(`UPDATE jobs SET deleted_at = ? WHERE id = ?`, ms(now), id)
 	return affectedOrNotFound(res, err)
 }
+
+// FailUnverified marks a successful job as failed because its backup could not
+// be verified in S3. It is a no-op error (ErrConflict) unless status is success.
+func (s *Store) FailUnverified(id int64, reason string, now time.Time) error {
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = ? WHERE id = ? AND status = 'success'`,
+		"backup não verificado no S3: "+reason, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, gerr := s.GetJob(id); gerr != nil {
+			return gerr
+		}
+		return ErrConflict
+	}
+	return nil
+}
