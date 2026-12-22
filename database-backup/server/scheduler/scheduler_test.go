@@ -1,0 +1,367 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"io"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/s3store"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/store"
+)
+
+var t0 = time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+type fakeS3 struct {
+	mu      sync.Mutex
+	deleted []string
+	delErr  map[string]error
+}
+
+func (f *fakeS3) Upload(ctx context.Context, key string, r io.Reader, meta map[string]string) (int64, error) {
+	return 0, nil
+}
+func (f *fakeS3) Delete(ctx context.Context, key string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.delErr[key]; err != nil {
+		return err
+	}
+	f.deleted = append(f.deleted, key)
+	return nil
+}
+func (f *fakeS3) ListPrefix(ctx context.Context, prefix string) ([]s3store.Object, error) {
+	return nil, nil
+}
+
+type env struct {
+	st     *store.Store
+	s3     *fakeS3
+	sch    *Scheduler
+	agent  store.Agent
+	target store.Target
+	now    time.Time
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	a, err := st.CreateAgent("srv", []byte("hash"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncTargets(a.ID, []protocol.Connection{{Name: "main", Type: protocol.DBPostgres, Databases: []string{"My-App"}}}); err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := st.ListTargets()
+	tg := ts[0]
+	tg.Enabled, tg.Retention, tg.Cron = true, 2, "0 2 * * *"
+	if err := st.UpdateTarget(tg); err != nil {
+		t.Fatal(err)
+	}
+	tg, _ = st.GetTarget(tg.ID)
+	loc, err := time.LoadLocation("America/Sao_Paulo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{st: st, s3: &fakeS3{}, agent: a, target: tg, now: t0}
+	e.sch = New(st, e.s3, loc, Config{
+		PendingExpiry: time.Hour, StaleTimeout: 2 * time.Hour, SelfBackupRetention: 2,
+		Now: func() time.Time { return e.now },
+	})
+	return e
+}
+
+func TestScheduledSkipsWhenActive(t *testing.T) {
+	e := newEnv(t)
+	j, err := e.sch.EnqueueBackup(e.target, "schedule", e.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.sch.EnqueueBackup(e.target, "schedule", e.now); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("scheduled: %v", err)
+	}
+	if _, err := e.sch.EnqueueBackup(e.target, "manual", e.now); !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("manual: %v", err)
+	}
+	jobs, _ := e.st.ListJobs(store.JobFilter{})
+	if len(jobs) != 1 || jobs[0].ID != j.ID {
+		t.Fatalf("jobs=%v", jobs)
+	}
+}
+
+func TestEnqueueUnavailable(t *testing.T) {
+	e := newEnv(t)
+	m := e.target
+	m.Missing = true
+	if _, err := e.sch.EnqueueBackup(m, "manual", e.now); !errors.Is(err, ErrTargetUnavailable) {
+		t.Errorf("missing: %v", err)
+	}
+	d := e.target
+	d.Enabled = false
+	if _, err := e.sch.EnqueueBackup(d, "schedule", e.now); !errors.Is(err, ErrSkipped) {
+		t.Errorf("disabled scheduled: %v", err)
+	}
+	if _, err := e.sch.EnqueueBackup(d, "manual", e.now); err != nil {
+		t.Errorf("disabled manual should work: %v", err)
+	}
+	e2 := newEnv(t)
+	if err := e2.st.RevokeAgentAt(e2.agent.ID, e2.now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e2.sch.EnqueueBackup(e2.target, "manual", e2.now); !errors.Is(err, ErrTargetUnavailable) {
+		t.Errorf("revoked: %v", err)
+	}
+}
+
+func TestKeyAndMeta(t *testing.T) {
+	e := newEnv(t)
+	j, err := e.sch.EnqueueBackup(e.target, "manual", e.now) // 09:00 in Sao Paulo
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "srv/main/My-App/2026-12-22_09-00-00.sql.gz"; j.S3Key != want {
+		t.Errorf("key %q want %q", j.S3Key, want)
+	}
+	want := map[string]string{
+		"server": "srv", "connection": "main", "db-type": "postgres", "database": "My-App",
+		"created-at": "2026-12-22T09:00:00-03:00", "job-id": "1",
+	}
+	for k, v := range want {
+		if j.Meta[k] != v {
+			t.Errorf("meta[%s]=%q want %q", k, j.Meta[k], v)
+		}
+	}
+	if j.Status != "pending" || j.Trigger != "manual" || j.Kind != protocol.JobBackup || j.TargetID == nil || *j.TargetID != e.target.ID {
+		t.Errorf("job=%+v", j)
+	}
+}
+
+// finished creates a finished backup job for the target.
+func (e *env) finished(t *testing.T, status string, at time.Time) store.Job {
+	t.Helper()
+	tid := e.target.ID
+	j, err := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup,
+		Connection: "main", Database: "My-App", S3Key: "k/" + at.Format("150405"), CreatedAt: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ClaimNextJob(e.agent.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.FinishJob(e.agent.ID, j.ID, protocol.JobFinish{Status: status}, at); err != nil {
+		t.Fatal(err)
+	}
+	j, _ = e.st.GetJob(j.ID)
+	return j
+}
+
+func TestRetention(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	j1 := e.finished(t, "success", t0.Add(1*time.Minute))
+	j2 := e.finished(t, "success", t0.Add(2*time.Minute))
+	j3 := e.finished(t, "success", t0.Add(3*time.Minute))
+	f := e.finished(t, "failed", t0.Add(4*time.Minute))
+
+	if err := e.sch.ApplyRetention(ctx, f); err != nil || len(e.s3.deleted) != 0 {
+		t.Fatalf("failed job: err=%v deleted=%v", err, e.s3.deleted)
+	}
+	if err := e.sch.ApplyRetention(ctx, j3); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.s3.deleted) != 1 || e.s3.deleted[0] != j1.S3Key {
+		t.Fatalf("deleted=%v want [%s]", e.s3.deleted, j1.S3Key)
+	}
+	g1, _ := e.st.GetJob(j1.ID)
+	g2, _ := e.st.GetJob(j2.ID)
+	g3, _ := e.st.GetJob(j3.ID)
+	if g1.DeletedAt == nil || g2.DeletedAt != nil || g3.DeletedAt != nil {
+		t.Errorf("deleted_at: %v %v %v", g1.DeletedAt, g2.DeletedAt, g3.DeletedAt)
+	}
+}
+
+func TestRetentionNeverDeletesJustFinished(t *testing.T) {
+	e := newEnv(t)
+	e.target.Retention = 0 // treated as 1
+	tg := e.target
+	if err := e.st.UpdateTarget(tg); err != nil {
+		t.Fatal(err)
+	}
+	e.finished(t, "success", t0.Add(5*time.Minute)) // newer than j
+	j := e.finished(t, "success", t0.Add(1*time.Minute))
+	if err := e.sch.ApplyRetention(context.Background(), j); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := e.st.GetJob(j.ID)
+	if g.DeletedAt != nil {
+		t.Fatal("just-finished job was deleted")
+	}
+	for _, k := range e.s3.deleted {
+		if k == j.S3Key {
+			t.Fatal("deleted object of just-finished job")
+		}
+	}
+}
+
+func TestRetentionDeleteErrors(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	j1 := e.finished(t, "success", t0.Add(1*time.Minute))
+	j2 := e.finished(t, "success", t0.Add(2*time.Minute))
+	j3 := e.finished(t, "success", t0.Add(3*time.Minute))
+	e.finished(t, "success", t0.Add(4*time.Minute))
+	e.s3.delErr = map[string]error{j1.S3Key: errors.New("boom"), j2.S3Key: s3store.ErrNotFound}
+	last, _ := e.st.GetJob(j3.ID + 1)
+	if err := e.sch.ApplyRetention(ctx, last); err != nil {
+		t.Fatal(err)
+	}
+	g1, _ := e.st.GetJob(j1.ID)
+	g2, _ := e.st.GetJob(j2.ID)
+	if g1.DeletedAt != nil {
+		t.Error("job with failing delete must stay unmarked")
+	}
+	if g2.DeletedAt == nil {
+		t.Error("ErrNotFound must still mark deleted")
+	}
+}
+
+func TestStaleRunningFails(t *testing.T) {
+	e := newEnv(t)
+	mk := func(name string) store.Job {
+		tid := e.target.ID
+		j, err := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup,
+			Connection: name, Database: "d", CreatedAt: t0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	old := mk("c1")
+	fresh := mk("c2")
+	if _, err := e.st.ClaimNextJob(e.agent.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.st.ClaimNextJob(e.agent.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range []store.Job{old, fresh} {
+		if err := e.st.StartJob(e.agent.ID, j.ID, t0); err != nil { // ack
+			t.Fatal(err)
+		}
+	}
+	// fresh had activity 1h59 before now; old 2h01 before now
+	now := t0.Add(4 * time.Hour)
+	if err := e.st.AppendLog(e.agent.ID, fresh.ID, "x", now.Add(-119*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.AppendLog(e.agent.ID, old.ID, "x", now.Add(-121*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	e.sch.Sweep(now)
+	o, _ := e.st.GetJob(old.ID)
+	f, _ := e.st.GetJob(fresh.ID)
+	if o.Status != store.StatusFailed {
+		t.Errorf("2h01 job status %s", o.Status)
+	}
+	if f.Status != store.StatusRunning {
+		t.Errorf("1h59 job status %s", f.Status)
+	}
+}
+
+func TestPendingExpires(t *testing.T) {
+	e := newEnv(t)
+	tid := e.target.ID
+	mk := func(at time.Time) store.Job {
+		j, err := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup, CreatedAt: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+	old := mk(t0.Add(-61 * time.Minute))
+	recent := mk(t0.Add(-59 * time.Minute))
+	e.sch.Sweep(t0)
+	o, _ := e.st.GetJob(old.ID)
+	r, _ := e.st.GetJob(recent.ID)
+	if o.Status != store.StatusExpired || r.Status != store.StatusPending {
+		t.Errorf("old=%s recent=%s", o.Status, r.Status)
+	}
+}
+
+func TestSweepRequeuesUnacked(t *testing.T) {
+	e := newEnv(t)
+	tid := e.target.ID
+	j, _ := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup, CreatedAt: t0})
+	if _, err := e.st.ClaimNextJob(e.agent.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	e.sch.Sweep(t0.Add(time.Minute))
+	if g, _ := e.st.GetJob(j.ID); g.Status != store.StatusRunning {
+		t.Fatalf("1min: %s", g.Status)
+	}
+	e.sch.Sweep(t0.Add(3 * time.Minute))
+	if g, _ := e.st.GetJob(j.ID); g.Status != store.StatusPending {
+		t.Fatalf("3min: %s", g.Status)
+	}
+}
+
+func TestValidateCron(t *testing.T) {
+	if err := ValidateCron("0 2 * * *"); err != nil {
+		t.Error(err)
+	}
+	for _, bad := range []string{"bad", "", "0 0 2 * * *"} {
+		if ValidateCron(bad) == nil {
+			t.Errorf("%q should be invalid", bad)
+		}
+	}
+}
+
+func TestReloadAndUpcoming(t *testing.T) {
+	e := newEnv(t)
+	// second target, invalid cron; third, disabled
+	if err := e.st.SyncTargets(e.agent.ID, []protocol.Connection{{Name: "main", Type: protocol.DBPostgres, Databases: []string{"My-App", "b", "c", "d"}}}); err != nil {
+		t.Fatal(err)
+	}
+	ts, _ := e.st.ListTargets()
+	for _, tg := range ts {
+		switch tg.Database {
+		case "b":
+			tg.Enabled, tg.Cron, tg.Retention = true, "not cron", 1
+		case "c":
+			tg.Enabled, tg.Cron, tg.Retention = false, "0 1 * * *", 1
+		case "d":
+			tg.Enabled, tg.Cron, tg.Retention = true, "30 2 * * *", 1
+		default:
+			continue
+		}
+		if err := e.st.UpdateTarget(tg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.sch.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	up := e.sch.Upcoming(10)
+	if len(up) != 2 {
+		t.Fatalf("upcoming=%v", up)
+	}
+	// now is 09:00 Sao Paulo -> next 02:00 is 2026-12-23 02:00 -03:00 = 05:00 UTC
+	if want := time.Date(2026, 12, 23, 5, 0, 0, 0, time.UTC); !up[0].At.Equal(want) || up[0].TargetID != e.target.ID {
+		t.Errorf("first=%v want %v", up[0], want)
+	}
+	if !up[0].At.Before(up[1].At) {
+		t.Error("not sorted")
+	}
+	if got := e.sch.Upcoming(1); len(got) != 1 {
+		t.Errorf("limit: %v", got)
+	}
+}

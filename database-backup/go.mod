@@ -10,6 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.2
 	github.com/aws/smithy-go v1.31.2
 	github.com/go-chi/chi/v5 v5.5.0
+	github.com/robfig/cron/v3 v3.0.1
 	modernc.org/sqlite v1.64.0
 )
 

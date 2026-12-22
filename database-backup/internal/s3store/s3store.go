@@ -185,3 +185,25 @@ func mapErr(err error) error {
 	}
 	return err
 }
+
+// Object is a listed S3 object.
+type Object struct {
+	Key          string
+	LastModified time.Time
+}
+
+// ListPrefix lists every object whose key starts with prefix (paginated).
+func (s *Store) ListPrefix(ctx context.Context, prefix string) ([]Object, error) {
+	var out []Object
+	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range page.Contents {
+			out = append(out, Object{Key: aws.ToString(o.Key), LastModified: aws.ToTime(o.LastModified)})
+		}
+	}
+	return out, nil
+}

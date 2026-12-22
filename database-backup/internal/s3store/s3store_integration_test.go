@@ -142,3 +142,31 @@ func TestPresignGet(t *testing.T) {
 		t.Errorf("status %d body %q", resp.StatusCode, b)
 	}
 }
+
+func TestListPrefix(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	pfx := "it/list-" + time.Now().Format("150405.000") + "/"
+	const n = 1005 // more than one ListObjectsV2 page
+	for i := 0; i < n; i++ {
+		key := pfx + string(rune('a'+i%26)) + "-" + time.Duration(i).String()
+		if _, err := s.Upload(ctx, key, bytes.NewReader([]byte("x")), nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Delete(ctx, key) })
+	}
+	if _, err := s.Upload(ctx, "it/other-"+pfx, bytes.NewReader([]byte("x")), nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Delete(ctx, "it/other-"+pfx) })
+	objs, err := s.ListPrefix(ctx, pfx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objs) != n {
+		t.Fatalf("got %d objects want %d", len(objs), n)
+	}
+	if objs[0].LastModified.IsZero() {
+		t.Error("LastModified not set")
+	}
+}

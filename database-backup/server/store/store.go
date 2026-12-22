@@ -162,3 +162,10 @@ func b2i(b bool) int {
 	}
 	return 0
 }
+
+// BackupTo writes a consistent copy of the database to path (which must not
+// exist) using VACUUM INTO.
+func (s *Store) BackupTo(path string) error {
+	_, err := s.db.Exec(`VACUUM INTO ?`, path)
+	return err
+}
