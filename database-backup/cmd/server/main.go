@@ -146,6 +146,7 @@ func run() error {
 		sctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		if err := srv.Shutdown(sctx); err != nil {
 			runErr = err
+			srv.Close() // handlers must not outlive the hooks/store shutdown below
 		}
 		cancel()
 	}

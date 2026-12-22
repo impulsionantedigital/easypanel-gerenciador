@@ -513,3 +513,24 @@ func TestCreateAgentDuplicateName(t *testing.T) {
 		t.Fatalf("got %v want ErrConflict", err)
 	}
 }
+
+func TestFinishRestoreKeepsExpectedSha(t *testing.T) {
+	s := newStore(t)
+	a := newAgent(t, s)
+	j, err := s.CreateJob(Job{AgentID: a.ID, Kind: protocol.JobRestore, Connection: "pg", Database: "app", Sha256: "expected", CreatedAt: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimNextJob(a.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.StartJob(a.ID, j.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FinishJob(a.ID, j.ID, protocol.JobFinish{Status: protocol.StatusSuccess}, t0); err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := s.GetJob(j.ID); g.Sha256 != "expected" {
+		t.Fatalf("sha256 = %q, want it kept", g.Sha256)
+	}
+}

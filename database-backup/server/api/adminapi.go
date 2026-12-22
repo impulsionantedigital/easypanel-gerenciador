@@ -458,6 +458,12 @@ func (a *adminAPI) updateTarget(w http.ResponseWriter, r *http.Request) {
 		adminErr(w, "update target", err)
 		return
 	}
+	// Reload first: the change is already committed, so a failure building the response must not skip it.
+	var warning string
+	if err := a.Scheduler.Reload(); err != nil {
+		slog.Error("admin api: scheduler reload after target update", "target", t.ID, "err", err)
+		warning = "alteração salva, mas o agendador não pôde ser recarregado; reinicie o servidor"
+	}
 	names, err := a.agentNames()
 	if err != nil {
 		adminErr(w, "agent names", err)
@@ -466,11 +472,7 @@ func (a *adminAPI) updateTarget(w http.ResponseWriter, r *http.Request) {
 	resp := struct {
 		targetDTO
 		Warning string `json:"warning,omitempty"`
-	}{targetDTO: toTargetDTO(t, names[t.AgentID])}
-	if err := a.Scheduler.Reload(); err != nil {
-		slog.Error("admin api: scheduler reload after target update", "target", t.ID, "err", err)
-		resp.Warning = "alteração salva, mas o agendador não pôde ser recarregado; reinicie o servidor"
-	}
+	}{targetDTO: toTargetDTO(t, names[t.AgentID]), Warning: warning}
 	writeJSON(w, http.StatusOK, resp)
 }
 

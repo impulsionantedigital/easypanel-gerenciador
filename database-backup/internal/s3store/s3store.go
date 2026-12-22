@@ -76,6 +76,7 @@ func New(ctx context.Context, c Config) (*Store, error) {
 		presign: s3.NewPresignClient(client),
 		uploader: manager.NewUploader(client, func(u *manager.Uploader) {
 			u.PartSize = partSize
+			u.Concurrency = 2 // bound buffers (~2 x partSize) per job on shared servers
 		}),
 	}, nil
 }

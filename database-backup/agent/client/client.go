@@ -29,7 +29,6 @@ type Client struct {
 	http  *http.Client
 }
 
-// New builds a client; the HTTP timeout (40s) exceeds the central's ~30s long-poll.
 // StatusError is a non-2xx answer from the central.
 type StatusError struct {
 	Code int
@@ -79,6 +78,7 @@ func validateURL(raw string, allowInsecure bool) error {
 	return nil
 }
 
+// New builds a client; the HTTP timeout (40s) exceeds the central's ~30s long-poll.
 func New(baseURL, token string, allowInsecure bool) (*Client, error) {
 	if err := validateURL(baseURL, allowInsecure); err != nil {
 		return nil, err

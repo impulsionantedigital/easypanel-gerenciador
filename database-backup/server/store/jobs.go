@@ -234,7 +234,7 @@ func (s *Store) FinishJob(agentID, id int64, fin protocol.JobFinish, now time.Ti
 	if fin.Status != protocol.StatusSuccess && fin.Status != protocol.StatusFailed {
 		return ErrInvalid
 	}
-	res, err := s.db.Exec(`UPDATE jobs SET status = ?, finished_at = ?, last_activity = ?, size_bytes = ?, error = ?, sha256 = ?
+	res, err := s.db.Exec(`UPDATE jobs SET status = ?, finished_at = ?, last_activity = ?, size_bytes = ?, error = ?, sha256 = COALESCE(NULLIF(?, ''), sha256)
 		WHERE id = ? AND agent_id = ? AND status = 'running'`,
 		fin.Status, ms(now), ms(now), fin.SizeBytes, fin.Error, fin.Sha256, id, agentID)
 	if err != nil {

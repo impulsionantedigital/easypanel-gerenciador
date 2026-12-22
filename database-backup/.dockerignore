@@ -6,3 +6,5 @@ server/web/dist/*
 **/coverage
 .DS_Store
 README.md
+.env*
+*.db
