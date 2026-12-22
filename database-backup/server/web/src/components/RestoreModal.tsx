@@ -98,7 +98,7 @@ export default function RestoreModal({ job, dbType, agents, onClose, onDone }: P
           </div>
           {!resolved && <p role="alert" className="text-sm text-amber-700">A seleção anterior não está mais disponível; escolha o destino novamente.</p>}
           <p className="rounded-md bg-red-50 p-3 text-sm text-red-800">
-            O banco <strong>{database}</strong> será apagado e recriado.
+            O banco <strong>{database}</strong> será apagado e recriado. Pare a aplicação que usa este banco antes de restaurar, para que ela não reconecte durante o processo.
           </p>
           <div>
             <label className="label" htmlFor="rs-confirm">Digite o nome do banco para confirmar</label>

@@ -26,7 +26,7 @@ describe('RestoreModal', () => {
     await userEvent.clear(input)
     await userEvent.type(input, 'loja')
     expect(btn).toBeEnabled()
-    expect(screen.getByText(/será apagado e recriado/)).toHaveTextContent('O banco loja será apagado e recriado.')
+    expect(screen.getByText(/será apagado e recriado/)).toHaveTextContent('O banco loja será apagado e recriado. Pare a aplicação que usa este banco antes de restaurar')
   })
 
   it('lists only connections of the same db_type without error, from non-revoked agents', () => {
