@@ -28,37 +28,33 @@ As credenciais dos bancos existem somente nas variáveis de ambiente do agente: 
 
 ## Imagens
 
-O workflow [`.github/workflows/database-backup-images.yml`](../.github/workflows/database-backup-images.yml) publica as duas imagens no GitHub Container Registry, para `linux/amd64` e `linux/arm64`:
+O Easypanel compila as imagens direto do repositório. São dois Dockerfiles, ambos com contexto de build no diretório `database-backup/`:
 
-| Imagem | Papel |
+| Serviço | Dockerfile |
 |---|---|
-| `ghcr.io/impulsionantedigital/database-backup-central` | Mestre: interface, API e agendador (um só) |
-| `ghcr.io/impulsionantedigital/database-backup-agent` | Agente (um por servidor Easypanel) |
-
-Tags: `latest` e `sha-<commit>` a cada push na `main` que altere `database-backup/`; `X.Y.Z` e `X.Y` ao criar uma tag git `database-backup-vX.Y.Z`. O workflow também pode ser disparado à mão (aba **Actions**).
-
-Os pacotes do GHCR nascem **privados**. Ou torne-os públicos (GitHub > Packages > o pacote > Package settings > Change visibility), ou cadastre o registro no Easypanel com um token de acesso pessoal com permissão `read:packages`.
-
-Para compilar localmente, a partir do diretório `database-backup/`:
-
-```sh
-docker build -f deploy/server.Dockerfile -t database-backup-central .
-docker build -f deploy/agent.Dockerfile  -t database-backup-agent  .
-```
+| Mestre (central) | `deploy/server.Dockerfile` |
+| Agente | `deploy/agent.Dockerfile` |
 
 - A imagem do mestre é `distroless/static:nonroot` (uid 65532), expõe `8080` e declara `VOLUME /data`. O banco de fusos horários vai embutido no binário, então `TZ=America/Sao_Paulo` funciona.
 - A imagem do agente é `debian:bookworm-slim` com `postgresql-client-18` (PGDG), `mariadb-client`, `ca-certificates` e `tzdata`, rodando como usuário `agent` (uid 10001). Restaurações usam `/tmp` para o arquivo temporário (veja "Integridade").
 
-Arquivos de implantação em [`deploy/`](deploy/):
+Modelos de variáveis para colar na aba **Ambiente**: [`deploy/central.env.example`](deploy/central.env.example) e [`deploy/agent.env.example`](deploy/agent.env.example).
 
-| Arquivo | Uso |
-|---|---|
-| `central.env.example` / `agent.env.example` | Variáveis prontas para colar na aba **Ambiente** do Easypanel ou copiar para `central.env` / `agent.env`. |
-| `docker-compose.central.yml` / `docker-compose.agent.yml` | Implantação fora do Easypanel com Docker Compose. |
+### Fonte GitHub no Easypanel
+
+Nos dois serviços (mestre e agentes), use:
+
+- **Fonte**: GitHub, este repositório, branch `main`. Repositório privado exige o token do GitHub configurado nas configurações do Easypanel.
+- **Caminho de build** (Build Path): `/database-backup`
+- **Build**: Dockerfile, arquivo `deploy/server.Dockerfile` (mestre) ou `deploy/agent.Dockerfile` (agente).
+
+Se o Easypanel não encontrar o Dockerfile, informe o caminho a partir da raiz do repositório: `database-backup/deploy/server.Dockerfile` ou `database-backup/deploy/agent.Dockerfile`.
+
+Para atualizar, faça push na `main` e clique em **Implantar** (ou ative o deploy automático do serviço).
 
 ## Deploy do mestre no Easypanel
 
-1. Crie um serviço **App** com fonte **Imagem Docker**: `ghcr.io/impulsionantedigital/database-backup-central:latest`. (Alternativa: fonte **GitHub** com caminho de build `/database-backup` e Dockerfile `deploy/server.Dockerfile`.)
+1. Crie um serviço **App** com a fonte GitHub e o Dockerfile `deploy/server.Dockerfile` (veja acima).
 2. Em **Domínios**, configure um domínio com HTTPS apontando para a porta `8080`.
 3. Em **Montagens**, crie um volume montado em **`/data`** (é onde fica o SQLite `backup.db`). O diretório precisa ser gravável pelo uid 65532; volumes novos criados sobre a imagem herdam esse dono.
 4. Em **Ambiente**, cole o conteúdo de [`deploy/central.env.example`](deploy/central.env.example) e preencha (gere o `SESSION_SECRET` com `openssl rand -hex 32`).
@@ -88,7 +84,7 @@ Arquivos de implantação em [`deploy/`](deploy/):
 ## Deploy do agente (um por servidor)
 
 1. Na central, abra **Servidores > Adicionar servidor**, dê um nome único e copie o bloco de env gerado (o token só aparece uma vez).
-2. No Easypanel do servidor, crie um serviço **App** com fonte **Imagem Docker** `ghcr.io/impulsionantedigital/database-backup-agent:latest`, **sem domínio e sem portas**, no **mesmo projeto/rede dos bancos** (ou com acesso à rede deles).
+2. No Easypanel do servidor, crie um serviço **App** com a fonte GitHub e o Dockerfile `deploy/agent.Dockerfile` (veja "Fonte GitHub no Easypanel"), **sem domínio e sem portas**, no **mesmo projeto/rede dos bancos** (ou com acesso à rede deles).
 3. Em **Ambiente**, cole o bloco gerado pelo mestre, complete com as conexões (modelo em [`deploy/agent.env.example`](deploy/agent.env.example)) e implante. Em poucos segundos o servidor aparece online no mestre. Exemplo, usando o host interno do Easypanel (`<projeto>_<serviço>`):
 
 ```
