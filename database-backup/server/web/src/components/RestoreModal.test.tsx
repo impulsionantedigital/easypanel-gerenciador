@@ -1,0 +1,39 @@
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import RestoreModal from './RestoreModal'
+import type { Agent, Job } from '../types'
+
+const job = { id: 7, database: 'loja', kind: 'backup', status: 'success' } as Job
+const agents: Agent[] = [
+  { id: 1, name: 'srv1', online: true, version: '1', last_seen: null, revoked: false, connections: [
+    { name: 'pg-main', type: 'postgres', server_version: '16', databases: ['loja', 'outro'] },
+    { name: 'my-main', type: 'mysql', server_version: '8', databases: ['x'] },
+    { name: 'pg-broken', type: 'postgres', server_version: '', databases: [], error: 'timeout' },
+  ] },
+  { id: 2, name: 'srv-revogado', online: false, version: '1', last_seen: null, revoked: true, connections: [
+    { name: 'pg-old', type: 'postgres', server_version: '14', databases: ['a'] },
+  ] },
+]
+
+describe('RestoreModal', () => {
+  it('enables the button only when the typed text equals the database name', async () => {
+    render(<RestoreModal job={job} dbType="postgres" agents={agents} onClose={() => {}} onDone={() => {}} />)
+    const btn = screen.getByRole('button', { name: 'Restaurar' })
+    expect(btn).toBeDisabled()
+    const input = screen.getByLabelText(/Digite o nome do banco/)
+    await userEvent.type(input, 'lojA')
+    expect(btn).toBeDisabled()
+    await userEvent.clear(input)
+    await userEvent.type(input, 'loja')
+    expect(btn).toBeEnabled()
+    expect(screen.getByText(/será apagado e recriado/)).toHaveTextContent('O banco loja será apagado e recriado.')
+  })
+
+  it('lists only connections of the same db_type without error, from non-revoked agents', () => {
+    render(<RestoreModal job={job} dbType="postgres" agents={agents} onClose={() => {}} onDone={() => {}} />)
+    const opts = Array.from(screen.getByLabelText('Conexão').querySelectorAll('option')).map((o) => o.textContent)
+    expect(opts).toHaveLength(1)
+    expect(opts[0]).toContain('pg-main')
+    expect(screen.queryByText(/srv-revogado/)).not.toBeInTheDocument()
+  })
+})

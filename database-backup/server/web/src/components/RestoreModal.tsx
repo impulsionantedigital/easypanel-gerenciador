@@ -1,0 +1,106 @@
+import { useState } from 'react'
+import { api } from '../api'
+import type { Agent, DBType, Job } from '../types'
+import { Modal, errMsg } from './ui'
+
+const NEW = '__new__'
+
+interface Props {
+  job: Job
+  dbType: DBType
+  agents: Agent[]
+  onClose: () => void
+  onDone: (j: Job) => void
+}
+
+export default function RestoreModal({ job, dbType, agents, onClose, onDone }: Props) {
+  // Only non-revoked agents' connections of the same db_type, without error.
+  const options = agents
+    .filter((a) => !a.revoked)
+    .map((a) => ({ agent: a, conns: a.connections.filter((c) => c.type === dbType && !c.error) }))
+    .filter((o) => o.conns.length > 0)
+
+  const [agentId, setAgentId] = useState<number>(options[0]?.agent.id ?? 0)
+  const agentOpt = options.find((o) => o.agent.id === agentId)
+  const [connName, setConnName] = useState<string>(options[0]?.conns[0]?.name ?? '')
+  const conn = agentOpt?.conns.find((c) => c.name === connName)
+  const [dbSel, setDbSel] = useState<string>(conn?.databases.includes(job.database) ? job.database : NEW)
+  const [newName, setNewName] = useState(job.database)
+  const [confirm, setConfirm] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const database = dbSel === NEW ? newName : dbSel
+  const ok = !!conn && database !== '' && confirm === database && !busy
+
+  const pickAgent = (id: number) => {
+    setAgentId(id)
+    const o = options.find((x) => x.agent.id === id)
+    const first = o?.conns[0]
+    setConnName(first?.name ?? '')
+    setDbSel(first?.databases.includes(job.database) ? job.database : NEW)
+    setConfirm('')
+  }
+  const pickConn = (name: string) => {
+    setConnName(name)
+    const c = agentOpt?.conns.find((x) => x.name === name)
+    setDbSel(c?.databases.includes(job.database) ? job.database : NEW)
+    setConfirm('')
+  }
+
+  const submit = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      onDone(await api.restore(job.id, { agent_id: agentId, connection: connName, database, confirm }))
+    } catch (e) {
+      setError(errMsg(e))
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal title={`Restaurar backup #${job.id}`} onClose={onClose}>
+      {options.length === 0 ? (
+        <p className="text-sm text-slate-600">Nenhuma conexão disponível do tipo {dbType} (sem erro) em servidores ativos.</p>
+      ) : (
+        <div className="space-y-3">
+          <div>
+            <label className="label" htmlFor="rs-agent">Servidor</label>
+            <select id="rs-agent" className="input" value={agentId} onChange={(e) => pickAgent(Number(e.target.value))}>
+              {options.map((o) => <option key={o.agent.id} value={o.agent.id}>{o.agent.name}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="label" htmlFor="rs-conn">Conexão</label>
+            <select id="rs-conn" className="input" value={connName} onChange={(e) => pickConn(e.target.value)}>
+              {agentOpt?.conns.map((c) => <option key={c.name} value={c.name}>{c.name} ({c.type} {c.server_version})</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="label" htmlFor="rs-db">Banco de destino</label>
+            <select id="rs-db" className="input" value={dbSel} onChange={(e) => { setDbSel(e.target.value); setConfirm('') }}>
+              {conn?.databases.map((d) => <option key={d} value={d}>{d}</option>)}
+              <option value={NEW}>Novo nome…</option>
+            </select>
+            {dbSel === NEW && (
+              <input aria-label="Novo nome do banco" className="input mt-1" value={newName} onChange={(e) => { setNewName(e.target.value); setConfirm('') }} />
+            )}
+          </div>
+          <p className="rounded-md bg-red-50 p-3 text-sm text-red-800">
+            O banco <strong>{database}</strong> será apagado e recriado.
+          </p>
+          <div>
+            <label className="label" htmlFor="rs-confirm">Digite o nome do banco para confirmar</label>
+            <input id="rs-confirm" className="input" autoComplete="off" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+          </div>
+          {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
+        </div>
+      )}
+      <div className="mt-5 flex justify-end gap-2">
+        <button className="btn" onClick={onClose}>Cancelar</button>
+        <button className="btn btn-danger" disabled={!ok} onClick={submit}>Restaurar</button>
+      </div>
+    </Modal>
+  )
+}

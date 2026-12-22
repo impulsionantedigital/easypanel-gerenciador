@@ -758,3 +758,29 @@ func TestFinishHookTrackedByWaitGroup(t *testing.T) {
 	}
 	<-ran
 }
+
+func TestSPAMissingIndexReturns503(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	adm, err := auth.NewAdmin("admin", testPass, testSecret, true, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := &fakeObj{objects: map[string]bool{}}
+	sch := scheduler.New(st, obj, time.UTC, scheduler.Config{})
+	h := NewRouter(Deps{Store: st, Admin: adm, Scheduler: sch, S3: obj, Web: fstest.MapFS{".gitkeep": {Data: nil}}})
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL + "/servidores")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || string(b) != "Interface não compilada" {
+		t.Fatalf("got %d %q", resp.StatusCode, b)
+	}
+}

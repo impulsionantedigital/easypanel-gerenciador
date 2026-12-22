@@ -132,6 +132,12 @@ func (a *adminAPI) spa(w http.ResponseWriter, r *http.Request) {
 		name = "index.html"
 	}
 	f, err := a.Web.Open(name)
+	if err != nil && name == "index.html" && errors.Is(err, fs.ErrNotExist) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("Interface não compilada"))
+		return
+	}
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "não encontrado")
 		return
