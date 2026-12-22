@@ -1,3 +1,4 @@
 .superpowers/
 .DS_Store
 node_modules/
+database-backup/deploy/*.env

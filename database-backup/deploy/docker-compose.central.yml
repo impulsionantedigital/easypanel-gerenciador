@@ -1,0 +1,18 @@
+# Mestre (central) fora do Easypanel, com Docker Compose.
+#   cp central.env.example central.env   # e preencha
+#   docker compose -f docker-compose.central.yml up -d
+# Coloque um proxy reverso com HTTPS na frente da porta 8080 (os agentes exigem https).
+services:
+  central:
+    image: ghcr.io/impulsionantedigital/database-backup-central:latest
+    # Para compilar localmente em vez de baixar a imagem:
+    # build: {context: .., dockerfile: deploy/server.Dockerfile}
+    restart: unless-stopped
+    env_file: central.env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - central-data:/data
+
+volumes:
+  central-data:

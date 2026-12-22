@@ -1,0 +1,61 @@
+# Publica as imagens do database-backup no GitHub Container Registry (ghcr.io).
+#   ghcr.io/<dono>/database-backup-central  (mestre: interface + API + agendador)
+#   ghcr.io/<dono>/database-backup-agent    (um por servidor Easypanel)
+# Tags: "latest" e "sha-<commit>" a cada push na main; "X.Y.Z" e "X.Y" em tags database-backup-vX.Y.Z.
+name: database-backup images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "database-backup/**"
+      - ".github/workflows/database-backup-images.yml"
+    tags: ["database-backup-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: database-backup-central
+            dockerfile: deploy/server.Dockerfile
+          - name: database-backup-agent
+            dockerfile: deploy/agent.Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.name }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=match,pattern=database-backup-v(\d+\.\d+\.\d+),group=1
+            type=match,pattern=database-backup-v(\d+\.\d+)\.\d+,group=1
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: database-backup
+          file: database-backup/${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

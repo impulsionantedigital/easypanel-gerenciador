@@ -8,3 +8,4 @@ server/web/dist/*
 README.md
 .env*
 *.db
+deploy/*.env

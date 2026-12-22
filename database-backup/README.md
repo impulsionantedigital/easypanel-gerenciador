@@ -4,7 +4,7 @@ Gerenciador de backups de bancos MySQL/MariaDB e PostgreSQL para vários servido
 
 São duas peças:
 
-- **Central** (`database-backup-server`): interface web, API, agendador (cron), histórico, retenção. Guarda a configuração em SQLite (`/data`). Nunca conecta nos bancos.
+- **Central (mestre)** (`database-backup-central`): interface web, API, agendador (cron), histórico, retenção. Guarda a configuração em SQLite (`/data`). Nunca conecta nos bancos.
 - **Agente** (`database-backup-agent`): um por servidor Easypanel. Só faz conexões de saída (polling na central). Executa dump/restore localmente e envia/baixa direto do S3.
 
 ```
@@ -28,22 +28,41 @@ As credenciais dos bancos existem somente nas variáveis de ambiente do agente: 
 
 ## Imagens
 
-Construa a partir do diretório `database-backup/`:
+O workflow [`.github/workflows/database-backup-images.yml`](../.github/workflows/database-backup-images.yml) publica as duas imagens no GitHub Container Registry, para `linux/amd64` e `linux/arm64`:
+
+| Imagem | Papel |
+|---|---|
+| `ghcr.io/impulsionantedigital/database-backup-central` | Mestre: interface, API e agendador (um só) |
+| `ghcr.io/impulsionantedigital/database-backup-agent` | Agente (um por servidor Easypanel) |
+
+Tags: `latest` e `sha-<commit>` a cada push na `main` que altere `database-backup/`; `X.Y.Z` e `X.Y` ao criar uma tag git `database-backup-vX.Y.Z`. O workflow também pode ser disparado à mão (aba **Actions**).
+
+Os pacotes do GHCR nascem **privados**. Ou torne-os públicos (GitHub > Packages > o pacote > Package settings > Change visibility), ou cadastre o registro no Easypanel com um token de acesso pessoal com permissão `read:packages`.
+
+Para compilar localmente, a partir do diretório `database-backup/`:
 
 ```sh
-docker build -f deploy/server.Dockerfile -t database-backup-server .
+docker build -f deploy/server.Dockerfile -t database-backup-central .
 docker build -f deploy/agent.Dockerfile  -t database-backup-agent  .
 ```
 
-- A imagem da central é `distroless/static:nonroot` (uid 65532), expõe `8080` e declara `VOLUME /data`. O banco de fusos horários vai embutido no binário, então `TZ=America/Sao_Paulo` funciona.
+- A imagem do mestre é `distroless/static:nonroot` (uid 65532), expõe `8080` e declara `VOLUME /data`. O banco de fusos horários vai embutido no binário, então `TZ=America/Sao_Paulo` funciona.
 - A imagem do agente é `debian:bookworm-slim` com `postgresql-client-18` (PGDG), `mariadb-client`, `ca-certificates` e `tzdata`, rodando como usuário `agent` (uid 10001). Restaurações usam `/tmp` para o arquivo temporário (veja "Integridade").
 
-## Deploy da central no Easypanel
+Arquivos de implantação em [`deploy/`](deploy/):
 
-1. Crie um app a partir da imagem da central (ou do repositório, usando `deploy/server.Dockerfile` com contexto `database-backup/`).
+| Arquivo | Uso |
+|---|---|
+| `central.env.example` / `agent.env.example` | Variáveis prontas para colar na aba **Ambiente** do Easypanel ou copiar para `central.env` / `agent.env`. |
+| `docker-compose.central.yml` / `docker-compose.agent.yml` | Implantação fora do Easypanel com Docker Compose. |
+
+## Deploy do mestre no Easypanel
+
+1. Crie um serviço **App** com fonte **Imagem Docker**: `ghcr.io/impulsionantedigital/database-backup-central:latest`. (Alternativa: fonte **GitHub** com caminho de build `/database-backup` e Dockerfile `deploy/server.Dockerfile`.)
 2. Em **Domínios**, configure um domínio com HTTPS apontando para a porta `8080`.
 3. Em **Montagens**, crie um volume montado em **`/data`** (é onde fica o SQLite `backup.db`). O diretório precisa ser gravável pelo uid 65532; volumes novos criados sobre a imagem herdam esse dono.
-4. Em **Ambiente**, defina as variáveis abaixo.
+4. Em **Ambiente**, cole o conteúdo de [`deploy/central.env.example`](deploy/central.env.example) e preencha (gere o `SESSION_SECRET` com `openssl rand -hex 32`).
+5. Implante e acesse o domínio com `ADMIN_USER` / `ADMIN_PASSWORD`.
 
 ### Variáveis da central
 
@@ -69,8 +88,8 @@ docker build -f deploy/agent.Dockerfile  -t database-backup-agent  .
 ## Deploy do agente (um por servidor)
 
 1. Na central, abra **Servidores > Adicionar servidor**, dê um nome único e copie o bloco de env gerado (o token só aparece uma vez).
-2. No Easypanel do servidor, crie um app a partir da imagem do agente, **sem domínio**, no **mesmo projeto/rede dos bancos** (ou com acesso à rede deles).
-3. Cole as variáveis e ajuste as conexões. Exemplo, usando o host interno do Easypanel (`<projeto>_<serviço>`):
+2. No Easypanel do servidor, crie um serviço **App** com fonte **Imagem Docker** `ghcr.io/impulsionantedigital/database-backup-agent:latest`, **sem domínio e sem portas**, no **mesmo projeto/rede dos bancos** (ou com acesso à rede deles).
+3. Em **Ambiente**, cole o bloco gerado pelo mestre, complete com as conexões (modelo em [`deploy/agent.env.example`](deploy/agent.env.example)) e implante. Em poucos segundos o servidor aparece online no mestre. Exemplo, usando o host interno do Easypanel (`<projeto>_<serviço>`):
 
 ```
 CENTRAL_URL=https://backup.meudominio.com

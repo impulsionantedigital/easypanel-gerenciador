@@ -1,13 +1,16 @@
 # Agente (um por servidor Easypanel). Contexto de build: o diretório database-backup/.
-FROM golang:1.27-bookworm AS build
+# O binário é cross-compilado na arquitetura do builder (amd64/arm64).
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm AS build
+ARG TARGETOS
+ARG TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -tags timetzdata -ldflags "-s -w" -o /out/agent ./cmd/agent
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -tags timetzdata -ldflags "-s -w" -o /out/agent ./cmd/agent
 
 FROM debian:bookworm-slim
-# Mesmos pacotes do deploy/test-runner.Dockerfile: pg_dump/psql 17 (PGDG) e cliente MariaDB.
+# Mesmos pacotes do deploy/test-runner.Dockerfile: pg_dump/psql 18 (PGDG) e cliente MariaDB.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl gnupg tzdata \
  && install -d /usr/share/keyrings \
