@@ -100,3 +100,14 @@ func TestLoadErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowInsecureCentral(t *testing.T) {
+	c, err := load(t)
+	if err != nil || c.AllowInsecureCentral {
+		t.Fatalf("default must be false: %v %v", c.AllowInsecureCentral, err)
+	}
+	c, err = load(t, "ALLOW_INSECURE_CENTRAL=true")
+	if err != nil || !c.AllowInsecureCentral {
+		t.Fatalf("want true: %v %v", c.AllowInsecureCentral, err)
+	}
+}

@@ -18,7 +18,7 @@ func TestAuthHeaderOnEveryRequest(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer srv.Close()
-	c := New(srv.URL+"/", "tok")
+	c, _ := New(srv.URL+"/", "tok", false)
 	ctx := context.Background()
 	if err := c.Heartbeat(ctx, protocol.Heartbeat{}); err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestNextJobDecodesAndErrors(t *testing.T) {
 		w.Write([]byte(strings.Repeat("x", 2000)))
 	}))
 	defer srv.Close()
-	c := New(srv.URL, "t")
+	c, _ := New(srv.URL, "t", false)
 	j, err := c.NextJob(context.Background())
 	if err != nil || j == nil || j.ID != 3 || j.Connection != "pg" {
 		t.Fatalf("%+v %v", j, err)
@@ -66,5 +66,63 @@ func TestNextJobDecodesAndErrors(t *testing.T) {
 	_, err = c.NextJob(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "500") || len(err.Error()) > 600 {
 		t.Fatalf("bad error: %v", err)
+	}
+}
+
+func TestNewValidatesURL(t *testing.T) {
+	cases := []struct {
+		url   string
+		allow bool
+		ok    bool
+	}{
+		{"https://central.example.com", false, true},
+		{"http://central.example.com", false, false},
+		{"http://central.example.com", true, true},
+		{"http://localhost:8080", false, true},
+		{"http://127.0.0.1:8080", false, true},
+		{"http://127.5.6.7", false, true},
+		{"http://[::1]:8080", false, true},
+		{"ftp://central.example.com", true, false},
+		{"https://", false, false},
+		{"central.example.com", false, false},
+		{"", false, false},
+	}
+	for _, c := range cases {
+		_, err := New(c.url, "t", c.allow)
+		if (err == nil) != c.ok {
+			t.Errorf("New(%q, allow=%v): err=%v, want ok=%v", c.url, c.allow, err, c.ok)
+		}
+	}
+}
+
+func TestRedirectsAreNotFollowed(t *testing.T) {
+	hit := false
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		w.WriteHeader(204)
+	}))
+	defer other.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL, http.StatusFound)
+	}))
+	defer srv.Close()
+	c, _ := New(srv.URL, "t", false)
+	if err := c.Heartbeat(context.Background(), protocol.Heartbeat{}); err == nil {
+		t.Fatal("3xx must be an error")
+	}
+	if _, err := c.NextJob(context.Background()); err == nil {
+		t.Fatal("3xx must be an error")
+	}
+	if hit {
+		t.Fatal("redirect was followed")
+	}
+}
+
+func TestIsClientError(t *testing.T) {
+	if !IsClientError(ErrUnauthorized) || !IsClientError(&StatusError{Code: 409}) {
+		t.Fatal("4xx must be client errors")
+	}
+	if IsClientError(&StatusError{Code: 500}) || IsClientError(errors.New("net")) {
+		t.Fatal("5xx/network are not client errors")
 	}
 }

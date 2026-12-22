@@ -40,6 +40,9 @@ type Loop struct {
 	IdlePause        time.Duration // pause after an empty poll, default 1s
 	FinishTimeout    time.Duration // shutdown Finish, default 5s
 	FinishRetryWait  time.Duration // default 2s
+	StartRetryWait   time.Duration // default 1s
+
+	onFetched func() // test hook: called right after a job is fetched
 
 	mu      sync.Mutex
 	running int
@@ -72,9 +75,10 @@ func (l *Loop) Run(ctx context.Context) error {
 	def(&l.IdlePause, time.Second)
 	def(&l.FinishTimeout, 5*time.Second)
 	def(&l.FinishRetryWait, 2*time.Second)
-	max := l.Cfg.MaxConcurrent
-	if max < 1 {
-		max = 1
+	def(&l.StartRetryWait, time.Second)
+	slots := l.Cfg.MaxConcurrent
+	if slots < 1 {
+		slots = 1
 	}
 	l.busy = map[string]bool{}
 	l.queue = map[string][]protocol.Job{}
@@ -87,7 +91,7 @@ func (l *Loop) Run(ctx context.Context) error {
 		l.heartbeatLoop(ctx)
 	}()
 
-	l.poll(ctx, max)
+	l.poll(ctx, slots)
 
 	l.wg.Wait()
 	hb.Wait()
@@ -100,7 +104,7 @@ func (l *Loop) Run(ctx context.Context) error {
 	l.queue = map[string][]protocol.Job{}
 	l.mu.Unlock()
 	for _, j := range left {
-		l.finish(j.ID, protocol.JobFinish{Status: protocol.StatusFailed, Error: "agente encerrado"}, true)
+		l.finish(ctx, j.ID, shutdownFinish())
 	}
 	return nil
 }
@@ -207,16 +211,16 @@ func (l *Loop) notify() {
 }
 
 // canPoll reports whether a global slot is free (and the local queue is not full).
-func (l *Loop) canPoll(max int) bool {
+func (l *Loop) canPoll(slots int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.running < max && l.queued < max
+	return l.running < slots && l.queued < slots
 }
 
-func (l *Loop) poll(ctx context.Context, max int) {
+func (l *Loop) poll(ctx context.Context, slots int) {
 	backoff := l.BackoffMin
 	for ctx.Err() == nil {
-		if !l.canPoll(max) {
+		if !l.canPoll(slots) {
 			select {
 			case <-ctx.Done():
 				return
@@ -225,6 +229,19 @@ func (l *Loop) poll(ctx context.Context, max int) {
 			continue
 		}
 		job, err := l.Client.NextJob(ctx)
+		if job != nil {
+			// A fetched job must always end up with a Finish.
+			backoff = l.BackoffMin
+			if l.onFetched != nil {
+				l.onFetched()
+			}
+			if ctx.Err() != nil {
+				l.finish(ctx, job.ID, shutdownFinish())
+				return
+			}
+			l.dispatch(ctx, *job)
+			continue
+		}
 		switch {
 		case ctx.Err() != nil:
 			return
@@ -241,14 +258,11 @@ func (l *Loop) poll(ctx context.Context, max int) {
 			if backoff *= 2; backoff > l.BackoffMax {
 				backoff = l.BackoffMax
 			}
-		case job == nil:
+		default:
 			backoff = l.BackoffMin
 			if !sleep(ctx, l.IdlePause) {
 				return
 			}
-		default:
-			backoff = l.BackoffMin
-			l.dispatch(ctx, *job)
 		}
 	}
 }
@@ -288,38 +302,115 @@ func (l *Loop) worker(ctx context.Context, job protocol.Job) {
 	l.notify()
 }
 
-func (l *Loop) execute(ctx context.Context, job protocol.Job) {
-	slog.Info("job iniciado", "job", job.ID, "kind", job.Kind, "connection", job.Connection, "database", job.Database)
-	if err := l.Client.Start(ctx, job.ID); err != nil && ctx.Err() == nil {
-		slog.Warn("falha ao notificar início do job", "job", job.ID, "error", err)
-	}
-	sink := func(c context.Context, text string) error { return l.Client.Log(c, job.ID, text) }
-	fin := l.Runner.Run(ctx, job, sink)
-	shutdown := ctx.Err() != nil
-	if shutdown {
-		fin = protocol.JobFinish{Status: protocol.StatusFailed, Error: "agente encerrado"}
-	}
-	slog.Info("job finalizado", "job", job.ID, "status", fin.Status)
-	l.finish(job.ID, fin, shutdown)
+func shutdownFinish() protocol.JobFinish {
+	return protocol.JobFinish{Status: protocol.StatusFailed, Error: "agente encerrado"}
 }
 
-// finish reports the outcome with retries, on a context independent of the
-// (possibly cancelled) main one.
-func (l *Loop) finish(id int64, fin protocol.JobFinish, shutdown bool) {
-	timeout := 30 * time.Second
-	attempts := 3
-	if shutdown {
+var systemDBs = map[protocol.DBType][]string{
+	protocol.DBMySQL:    {"mysql", "information_schema", "performance_schema", "sys"},
+	protocol.DBPostgres: {"postgres", "template0", "template1"},
+}
+
+// allowed enforces the agent's own database allowlist, independent of the central.
+// Unknown connections pass (the runner fails them cleanly).
+func (l *Loop) allowed(job protocol.Job) bool {
+	for _, dc := range l.Cfg.Conns {
+		if dc.Name != job.Connection {
+			continue
+		}
+		for _, s := range systemDBs[dc.Type] {
+			if strings.EqualFold(s, job.Database) {
+				return false
+			}
+		}
+		for _, d := range dc.Databases {
+			if d == "*" || d == job.Database {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// start is the mandatory gate before running a job. It reports whether to run.
+func (l *Loop) start(ctx context.Context, job protocol.Job) bool {
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		err := l.Client.Start(ctx, job.ID)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if client.IsClientError(err) {
+			slog.Error("central recusou o início do job; ignorando", "job", job.ID, "error", err)
+			return false
+		}
+		slog.Warn("falha ao notificar início do job", "job", job.ID, "attempt", i+1, "error", err)
+		if i < attempts-1 && !sleep(ctx, l.StartRetryWait) {
+			return false
+		}
+	}
+	slog.Error("não foi possível notificar início do job; ignorando", "job", job.ID)
+	return false
+}
+
+func (l *Loop) execute(ctx context.Context, job protocol.Job) {
+	if !l.allowed(job) {
+		slog.Warn("job rejeitado: banco não permitido", "job", job.ID, "connection", job.Connection, "database", job.Database)
+		l.finish(ctx, job.ID, protocol.JobFinish{Status: protocol.StatusFailed, Error: "banco não permitido neste agente"})
+		return
+	}
+	if ctx.Err() != nil {
+		l.finish(ctx, job.ID, shutdownFinish())
+		return
+	}
+	if !l.start(ctx, job) {
+		if ctx.Err() != nil {
+			l.finish(ctx, job.ID, shutdownFinish())
+		}
+		return
+	}
+	slog.Info("job iniciado", "job", job.ID, "kind", job.Kind, "connection", job.Connection, "database", job.Database)
+	sink := func(c context.Context, text string) error { return l.Client.Log(c, job.ID, text) }
+	fin := l.Runner.Run(ctx, job, sink)
+	if ctx.Err() != nil && fin.Status != protocol.StatusSuccess {
+		fin = shutdownFinish()
+	}
+	slog.Info("job finalizado", "job", job.ID, "status", fin.Status)
+	l.finish(ctx, job.ID, fin)
+}
+
+// finish reports the outcome on a context independent of the (possibly
+// cancelled) main one. It retries transient errors, but not at shutdown
+// (single attempt, short timeout) nor on 4xx.
+func (l *Loop) finish(ctx context.Context, id int64, fin protocol.JobFinish) {
+	timeout, attempts := 30*time.Second, 3
+	if ctx.Err() != nil {
 		timeout, attempts = l.FinishTimeout, 1
 	}
+	try := func(d time.Duration) error {
+		fctx, cancel := context.WithTimeout(context.Background(), d)
+		defer cancel()
+		return l.Client.Finish(fctx, id, fin)
+	}
 	var err error
-	for i := 0; i < attempts; i++ {
-		fctx, cancel := context.WithTimeout(context.Background(), timeout)
-		err = l.Client.Finish(fctx, id, fin)
-		cancel()
-		if err == nil {
+	for i := 0; ; i++ {
+		if err = try(timeout); err == nil {
 			return
 		}
-		time.Sleep(l.FinishRetryWait)
+		if client.IsClientError(err) || i >= attempts-1 {
+			break
+		}
+		if !sleep(ctx, l.FinishRetryWait) {
+			// Shutting down mid-retry: one last short attempt.
+			if err = try(l.FinishTimeout); err == nil {
+				return
+			}
+			break
+		}
 	}
 	slog.Error("falha ao enviar resultado do job", "job", id, "error", fmt.Sprint(err))
 }

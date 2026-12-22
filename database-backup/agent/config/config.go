@@ -26,7 +26,9 @@ type Config struct {
 	CentralURL, Token string
 	S3                s3store.Config
 	MaxConcurrent     int
-	Conns             []DBConn
+	// AllowInsecureCentral permits an http:// CENTRAL_URL for non-loopback hosts.
+	AllowInsecureCentral bool
+	Conns                []DBConn
 }
 
 var nameRe = regexp.MustCompile(`^DB_(\d+)_NAME=`)
@@ -62,6 +64,7 @@ func Load(env func(string) string, environ []string) (Config, error) {
 		return c, err
 	}
 	c.S3.Endpoint = env("S3_ENDPOINT")
+	c.AllowInsecureCentral = env("ALLOW_INSECURE_CENTRAL") == "true"
 
 	c.MaxConcurrent = 2
 	if v := env("MAX_CONCURRENT_JOBS"); v != "" {

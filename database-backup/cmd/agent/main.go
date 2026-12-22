@@ -39,6 +39,8 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// After the first signal, restore default handling so a second one kills the process.
+	go func() { <-ctx.Done(); stop() }()
 
 	store, err := s3store.New(ctx, cfg.S3)
 	if err != nil {
@@ -46,5 +48,9 @@ func run() error {
 	}
 	r := &runner.Runner{Clients: clients, Store: store}
 	slog.Info("agente iniciado", "version", loop.Version, "connections", len(cfg.Conns), "max_concurrent", cfg.MaxConcurrent)
-	return loop.Run(ctx, cfg, client.New(cfg.CentralURL, cfg.Token), r, clients)
+	c, err := client.New(cfg.CentralURL, cfg.Token, cfg.AllowInsecureCentral)
+	if err != nil {
+		return err
+	}
+	return loop.Run(ctx, cfg, c, r, clients)
 }

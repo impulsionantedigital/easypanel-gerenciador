@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -29,12 +30,68 @@ type Client struct {
 }
 
 // New builds a client; the HTTP timeout (40s) exceeds the central's ~30s long-poll.
-func New(baseURL, token string) *Client {
+// StatusError is a non-2xx answer from the central.
+type StatusError struct {
+	Code int
+	Body string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("central respondeu %d: %s", e.Code, e.Body)
+}
+
+// IsClientError reports whether err is a 4xx answer (including 401).
+func IsClientError(err error) bool {
+	if errors.Is(err, ErrUnauthorized) {
+		return true
+	}
+	var se *StatusError
+	return errors.As(err, &se) && se.Code >= 400 && se.Code < 500
+}
+
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validateURL requires https and a host; plain http only for loopback or when
+// allowInsecure is set.
+func validateURL(raw string, allowInsecure bool) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("CENTRAL_URL inválida: %w", err)
+	}
+	if u.Hostname() == "" {
+		return errors.New("CENTRAL_URL inválida: host ausente")
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !allowInsecure && !isLoopback(u.Hostname()) {
+			return errors.New("CENTRAL_URL usa http; use https (ou ALLOW_INSECURE_CENTRAL=true)")
+		}
+	default:
+		return fmt.Errorf("CENTRAL_URL inválida: esquema %q não suportado", u.Scheme)
+	}
+	return nil
+}
+
+func New(baseURL, token string, allowInsecure bool) (*Client, error) {
+	if err := validateURL(baseURL, allowInsecure); err != nil {
+		return nil, err
+	}
 	return &Client{
 		base:  strings.TrimRight(baseURL, "/"),
 		token: token,
-		http:  &http.Client{Timeout: 40 * time.Second},
-	}
+		http: &http.Client{
+			Timeout: 40 * time.Second,
+			// Never follow redirects: the bearer token must not leave the configured host.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
@@ -62,11 +119,12 @@ func check(resp *http.Response) error {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
+	// 3xx (redirects are not followed) and everything else non-2xx is an error.
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrBody))
 	if resp.StatusCode == http.StatusUnauthorized {
 		return ErrUnauthorized
 	}
-	return fmt.Errorf("central respondeu %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	return &StatusError{Code: resp.StatusCode, Body: strings.TrimSpace(string(b))}
 }
 
 func (c *Client) send(ctx context.Context, method, path string, body any) error {
@@ -97,7 +155,7 @@ func (c *Client) NextJob(ctx context.Context) (*protocol.Job, error) {
 		return nil, nil
 	}
 	var j protocol.Job
-	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&j); err != nil {
 		return nil, fmt.Errorf("resposta de job inválida: %w", err)
 	}
 	return &j, nil
