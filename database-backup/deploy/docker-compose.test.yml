@@ -1,0 +1,63 @@
+name: dbbackup-test
+services:
+  # MinIO no longer publishes public images on Docker Hub/quay; bitnamilegacy keeps a pinned copy (includes mc).
+  minio:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    environment: {MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: secret123}
+    ports: ["9000:9000"]
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || curl -sf http://localhost:9000/minio/health/live"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  minio-init:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    depends_on:
+      minio: {condition: service_healthy}
+    entrypoint: ["/bin/sh","-c","mc alias set local http://minio:9000 minioadmin secret123 && mc mb --ignore-existing local/test"]
+    restart: "no"
+  mysql8:
+    image: mysql:8
+    environment: {MYSQL_ROOT_PASSWORD: secret}
+    ports: ["3306:3306"]
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -psecret --silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  mariadb:
+    image: mariadb:11
+    environment: {MARIADB_ROOT_PASSWORD: secret}
+    ports: ["3307:3306"]
+    healthcheck:
+      test: ["CMD-SHELL", "healthcheck.sh --connect --innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  postgres14:
+    image: postgres:14
+    environment: {POSTGRES_PASSWORD: secret}
+    ports: ["5414:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  postgres17:
+    image: postgres:17
+    environment: {POSTGRES_PASSWORD: secret}
+    ports: ["5417:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  postgres18:
+    image: postgres:18
+    environment: {POSTGRES_PASSWORD: secret}
+    ports: ["5418:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
