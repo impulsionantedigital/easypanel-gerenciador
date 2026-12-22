@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
 import type { Agent, DBType, Job } from '../types'
 import { Modal, errMsg } from './ui'
@@ -29,25 +29,36 @@ export default function RestoreModal({ job, dbType, agents, onClose, onDone }: P
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
-  const agentOpt = options.find((o) => o.agent.id === agentSel) ?? options[0]
+  // Defaults apply only while nothing was selected; a selection that vanished resolves to undefined.
+  const agentOpt = agentSel === null ? options[0] : options.find((o) => o.agent.id === agentSel)
   const agentId = agentOpt?.agent.id ?? 0
-  const conn = agentOpt?.conns.find((c) => c.name === connSel) ?? agentOpt?.conns[0]
+  const conn = connSel === null ? agentOpt?.conns[0] : agentOpt?.conns.find((c) => c.name === connSel)
   const connName = conn?.name ?? ''
-  const dbSel = dbSelRaw !== null && (dbSelRaw === NEW || conn?.databases.includes(dbSelRaw))
-    ? dbSelRaw
-    : conn?.databases.includes(job.database) ? job.database : NEW
+  const dbSel: string | null = !conn
+    ? null
+    : dbSelRaw === null
+      ? conn.databases.includes(job.database) ? job.database : NEW
+      : dbSelRaw === NEW || conn.databases.includes(dbSelRaw) ? dbSelRaw : null
+  const resolved = !!agentOpt && !!conn && dbSel !== null
+  const database = dbSel === NEW ? newName : dbSel ?? ''
 
-  const database = dbSel === NEW ? newName : dbSel
-  const ok = !!conn && database !== '' && confirm === database && !busy
+  // The confirmation is bound to the full effective target.
+  const targetKey = resolved && database !== '' ? JSON.stringify([agentId, connName, database]) : ''
+  const [confirmFor, setConfirmFor] = useState('')
+  const typed = confirmFor === targetKey ? confirm : ''
+  useEffect(() => {
+    if (confirmFor !== targetKey) { setConfirm(''); setConfirmFor('') }
+  }, [confirmFor, targetKey])
+  const ok = resolved && database !== '' && typed === database && !busy
 
-  const pickAgent = (id: number) => { setAgentSel(id); setConnSel(null); setDbSel(null); setConfirm('') }
-  const pickConn = (name: string) => { setConnSel(name); setDbSel(null); setConfirm('') }
+  const pickAgent = (id: number) => { setAgentSel(id); setConnSel(null); setDbSel(null) }
+  const pickConn = (name: string) => { setConnSel(name); setDbSel(null) }
 
   const submit = async () => {
     setBusy(true)
     setError('')
     try {
-      onDone(await api.restore(job.id, { agent_id: agentId, connection: connName, database, confirm }))
+      onDone(await api.restore(job.id, { agent_id: agentId, connection: connName, database, confirm: typed }))
     } catch (e) {
       setError(errMsg(e))
       setBusy(false)
@@ -62,32 +73,36 @@ export default function RestoreModal({ job, dbType, agents, onClose, onDone }: P
         <div className="space-y-3">
           <div>
             <label className="label" htmlFor="rs-agent">Servidor</label>
-            <select id="rs-agent" className="input" value={agentId} onChange={(e) => pickAgent(Number(e.target.value))}>
+            <select id="rs-agent" className="input" value={agentOpt ? agentId : ''} onChange={(e) => pickAgent(Number(e.target.value))}>
+              {!agentOpt && <option value="">Selecione…</option>}
               {options.map((o) => <option key={o.agent.id} value={o.agent.id}>{o.agent.name}</option>)}
             </select>
           </div>
           <div>
             <label className="label" htmlFor="rs-conn">Conexão</label>
-            <select id="rs-conn" className="input" value={connName} onChange={(e) => pickConn(e.target.value)}>
+            <select id="rs-conn" className="input" value={conn ? connName : ''} onChange={(e) => pickConn(e.target.value)}>
+              {!conn && <option value="">Selecione…</option>}
               {agentOpt?.conns.map((c) => <option key={c.name} value={c.name}>{c.name} ({c.type} {c.server_version})</option>)}
             </select>
           </div>
           <div>
             <label className="label" htmlFor="rs-db">Banco de destino</label>
-            <select id="rs-db" className="input" value={dbSel} onChange={(e) => { setDbSel(e.target.value); setConfirm('') }}>
+            <select id="rs-db" className="input" value={dbSel ?? ''} onChange={(e) => setDbSel(e.target.value)}>
+              {dbSel === null && <option value="">Selecione…</option>}
               {conn?.databases.map((d) => <option key={d} value={d}>{d}</option>)}
               <option value={NEW}>Novo nome…</option>
             </select>
             {dbSel === NEW && (
-              <input aria-label="Novo nome do banco" className="input mt-1" value={newName} onChange={(e) => { setNewName(e.target.value); setConfirm('') }} />
+              <input aria-label="Novo nome do banco" className="input mt-1" value={newName} onChange={(e) => setNewName(e.target.value)} />
             )}
           </div>
+          {!resolved && <p role="alert" className="text-sm text-amber-700">A seleção anterior não está mais disponível; escolha o destino novamente.</p>}
           <p className="rounded-md bg-red-50 p-3 text-sm text-red-800">
             O banco <strong>{database}</strong> será apagado e recriado.
           </p>
           <div>
             <label className="label" htmlFor="rs-confirm">Digite o nome do banco para confirmar</label>
-            <input id="rs-confirm" className="input" autoComplete="off" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+            <input id="rs-confirm" className="input" autoComplete="off" value={typed} onChange={(e) => { setConfirm(e.target.value); setConfirmFor(targetKey) }} />
           </div>
           {error && <p role="alert" className="text-sm text-red-600">{error}</p>}
         </div>

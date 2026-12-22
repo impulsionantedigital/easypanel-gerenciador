@@ -59,4 +59,27 @@ describe('RestoreModal', () => {
     expect(screen.getByLabelText('Conexão')).toHaveValue('pg-main')
     expect(screen.getByLabelText('Banco de destino')).toHaveValue('loja')
   })
+
+  it('disables restore with no fallback when the selected agent disappears', async () => {
+    const two: Agent[] = [agents[0], { ...agents[0], id: 3, name: 'srv3' }]
+    const { rerender } = render(<RestoreModal job={job} dbType="postgres" agents={two} onClose={() => {}} onDone={() => {}} />)
+    await userEvent.selectOptions(screen.getByLabelText('Servidor'), '3')
+    await userEvent.type(screen.getByLabelText(/Digite o nome do banco/), 'loja')
+    const btn = screen.getByRole('button', { name: 'Restaurar' })
+    expect(btn).toBeEnabled()
+    rerender(<RestoreModal job={job} dbType="postgres" agents={[agents[0]]} onClose={() => {}} onDone={() => {}} />)
+    expect(btn).toBeDisabled()
+    expect(screen.getByLabelText('Servidor')).toHaveValue('')
+    expect(screen.getByText(/escolha o destino novamente/)).toBeInTheDocument()
+  })
+
+  it('clears the confirmation when an unselected default shifts after a refetch', async () => {
+    const { rerender } = render(<RestoreModal job={job} dbType="postgres" agents={[agents[0]]} onClose={() => {}} onDone={() => {}} />)
+    await userEvent.type(screen.getByLabelText(/Digite o nome do banco/), 'loja')
+    expect(screen.getByRole('button', { name: 'Restaurar' })).toBeEnabled()
+    const first: Agent = { ...agents[0], id: 9, name: 'novo' }
+    rerender(<RestoreModal job={job} dbType="postgres" agents={[first, agents[0]]} onClose={() => {}} onDone={() => {}} />)
+    expect(screen.getByLabelText(/Digite o nome do banco/)).toHaveValue('')
+    expect(screen.getByRole('button', { name: 'Restaurar' })).toBeDisabled()
+  })
 })

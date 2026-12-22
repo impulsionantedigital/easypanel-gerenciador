@@ -42,6 +42,22 @@ export function nextRuns(expr: string, n = 3, from: Date = new Date(), tz?: stri
   return Array.from({ length: n }, () => it.next().toDate())
 }
 
+export interface Preview { runs: string[]; label: string }
+
+/** Tz-aware preview; falls back to "(fuso indisponível)" without tz when the zone is rejected. */
+export function previewRuns(expr: string, tz: string, n = 3): Preview {
+  try {
+    const runs = nextRuns(expr, n, new Date(), tz).map((d) => formatDate(d, tz))
+    return { runs, label: `(fuso do servidor: ${tz})` }
+  } catch {
+    try {
+      return { runs: nextRuns(expr, n).map((d) => formatDate(d)), label: '(fuso indisponível)' }
+    } catch {
+      return { runs: [], label: '(fuso indisponível)' }
+    }
+  }
+}
+
 export function formatDate(iso: string | Date | null | undefined, timeZone?: string): string {
   if (!iso) return '—'
   const d = typeof iso === 'string' ? new Date(iso) : iso

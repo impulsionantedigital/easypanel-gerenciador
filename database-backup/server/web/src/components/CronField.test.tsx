@@ -20,7 +20,7 @@ describe('CronField', () => {
 
   it('valid custom expression calls onChange and previews next runs', async () => {
     const onChange = vi.fn()
-    render(<CronField value="" onChange={onChange} />)
+    render(<CronField value="" onChange={onChange} tz="UTC" />)
     await userEvent.type(screen.getByLabelText('Expressão cron'), '30 4 * * *')
     expect(onChange).toHaveBeenLastCalledWith('30 4 * * *')
     expect(screen.getByText(/Próximas/)).toBeInTheDocument()
@@ -41,5 +41,15 @@ describe('CronField', () => {
   it('labels the preview with the server timezone', () => {
     render(<CronField value="0 2 * * *" onChange={() => {}} tz="America/Sao_Paulo" />)
     expect(screen.getByText(/fuso do servidor: America\/Sao_Paulo/)).toBeInTheDocument()
+  })
+
+  it('does not render the preview until the timezone is known', () => {
+    render(<CronField value="0 2 * * *" onChange={() => {}} />)
+    expect(screen.queryByText(/Próximas/)).not.toBeInTheDocument()
+  })
+
+  it('falls back to "fuso indisponível" for a rejected timezone', () => {
+    render(<CronField value="0 2 * * *" onChange={() => {}} tz="Nope/Zone" />)
+    expect(screen.getByText(/fuso indisponível/)).toBeInTheDocument()
   })
 })

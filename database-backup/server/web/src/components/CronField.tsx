@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { cronError, formatDate, nextRuns } from '../lib'
+import { cronError, previewRuns } from '../lib'
 
 export const CRON_PRESETS = [
   { label: 'Diário 02:00', cron: '0 2 * * *' },
@@ -40,7 +40,8 @@ export default function CronField({ value, onChange, onValidity, showPreview = t
   }
 
   const current = mode === CUSTOM ? (error ? '' : text.trim()) : mode
-  const runs = showPreview && current ? nextRuns(current, 3, new Date(), tz) : []
+  // no preview until the server timezone is known (avoids a browser-tz flash)
+  const prev = showPreview && current && tz ? previewRuns(current, tz) : null
 
   return (
     <div>
@@ -54,9 +55,9 @@ export default function CronField({ value, onChange, onValidity, showPreview = t
         <input aria-label="Expressão cron" className="input mt-1 font-mono" placeholder="0 2 * * *" value={text} onChange={(e) => type(e.target.value)} />
       )}
       {error && <p role="alert" className="mt-1 text-xs text-red-600">{error}</p>}
-      {runs.length > 0 && (
+      {prev && prev.runs.length > 0 && (
         <p className="mt-1 text-xs text-slate-500">
-          Próximas{tz ? ` (fuso do servidor: ${tz})` : ''}: {runs.map((d) => formatDate(d, tz)).join(' · ')}
+          Próximas {prev.label}: {prev.runs.join(' · ')}
         </p>
       )}
     </div>

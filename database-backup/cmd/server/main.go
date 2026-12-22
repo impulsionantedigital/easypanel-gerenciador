@@ -120,7 +120,7 @@ func run() error {
 	hooks := newHooks(context.Background(), sch.ApplyRetention)
 	handler := api.NewRouter(api.Deps{
 		Store: st, Admin: admin, Scheduler: sch, S3: s3, Web: web.FS,
-		PublicURL: os.Getenv("PUBLIC_URL"), TZName: loc.String(), Hooks: &hooks.wg,
+		PublicURL: os.Getenv("PUBLIC_URL"), TZName: tzName(loc), Hooks: &hooks.wg,
 		OnJobFinished: hooks.onFinished,
 	})
 	// baseCtx is the parent of every request context: cancelling it at shutdown
@@ -199,4 +199,22 @@ func (h *hooks) shutdown(grace, cancelWait time.Duration) bool {
 		slog.Error("shutdown: retention did not stop in time")
 		return false
 	}
+}
+
+// tzName is the IANA name exposed to the UI; anything that is not a loadable
+// IANA name (e.g. "Local") falls back to UTC.
+func tzName(loc *time.Location) string {
+	name := loc.String()
+	if name == "Local" {
+		if _, off := time.Now().In(loc).Zone(); off == 0 {
+			return "UTC"
+		}
+		slog.Warn("TZ deve ser um nome IANA (ex.: America/Sao_Paulo); usando UTC na interface")
+		return "UTC"
+	}
+	if _, err := time.LoadLocation(name); err != nil {
+		slog.Warn("TZ deve ser um nome IANA (ex.: America/Sao_Paulo); usando UTC na interface", "tz", name)
+		return "UTC"
+	}
+	return name
 }
