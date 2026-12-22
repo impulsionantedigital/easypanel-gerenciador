@@ -1,0 +1,298 @@
+package store
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
+)
+
+const maxLogBytes = 2 << 20
+const truncMarker = "[...log truncado...]\n"
+
+type Job struct {
+	ID, AgentID                         int64
+	TargetID                            *int64
+	Kind                                protocol.JobKind
+	Connection, Database, S3Key         string
+	Meta                                map[string]string
+	Status                              string
+	Trigger                             string // schedule|manual
+	CreatedAt                           time.Time
+	StartedAt, FinishedAt, LastActivity *time.Time
+	SizeBytes                           int64
+	Sha256                              string
+	Log, Error                          string
+	DeletedAt                           *time.Time
+}
+
+type JobFilter struct {
+	AgentID, TargetID *int64
+	Status, Kind      string
+	From, To          *time.Time
+	Limit, Offset     int
+}
+
+const jobCols = `id, agent_id, target_id, kind, connection, database, s3_key, meta, status, trigger,
+ created_at, started_at, finished_at, last_activity, size_bytes, sha256, log, error, deleted_at`
+
+func scanJob(r scanner) (Job, error) {
+	var j Job
+	var tid, created, st, fin, la, del sql.NullInt64
+	var kind, meta string
+	if err := r.Scan(&j.ID, &j.AgentID, &tid, &kind, &j.Connection, &j.Database, &j.S3Key, &meta, &j.Status, &j.Trigger,
+		&created, &st, &fin, &la, &j.SizeBytes, &j.Sha256, &j.Log, &j.Error, &del); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Job{}, ErrNotFound
+		}
+		return Job{}, err
+	}
+	if tid.Valid {
+		v := tid.Int64
+		j.TargetID = &v
+	}
+	j.Kind = protocol.JobKind(kind)
+	if err := json.Unmarshal([]byte(meta), &j.Meta); err != nil {
+		return Job{}, err
+	}
+	j.CreatedAt = time.UnixMilli(created.Int64).UTC()
+	j.StartedAt, j.FinishedAt, j.LastActivity, j.DeletedAt = fromMs(st), fromMs(fin), fromMs(la), fromMs(del)
+	return j, nil
+}
+
+// CreateJob inserts a pending job. If Meta is non-nil, Meta["job-id"] is set
+// to the new id within the same transaction. CreatedAt defaults to now.
+func (s *Store) CreateJob(j Job) (Job, error) {
+	if j.Status == "" {
+		j.Status = StatusPending
+	}
+	if j.Trigger == "" {
+		j.Trigger = "manual"
+	}
+	if j.CreatedAt.IsZero() {
+		j.CreatedAt = time.Now()
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Job{}, err
+	}
+	defer tx.Rollback()
+	var meta []byte
+	if j.Meta != nil {
+		meta, _ = json.Marshal(j.Meta)
+	} else {
+		meta = []byte("null")
+	}
+	var tid any
+	if j.TargetID != nil {
+		tid = *j.TargetID
+	}
+	res, err := tx.Exec(`INSERT INTO jobs (agent_id, target_id, kind, connection, database, s3_key, meta, status, trigger, created_at, size_bytes, sha256)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		j.AgentID, tid, string(j.Kind), j.Connection, j.Database, j.S3Key, string(meta), j.Status, j.Trigger, ms(j.CreatedAt), j.SizeBytes, j.Sha256)
+	if err != nil {
+		return Job{}, err
+	}
+	id, _ := res.LastInsertId()
+	if j.Meta != nil {
+		cp := make(map[string]string, len(j.Meta)+1)
+		for k, v := range j.Meta {
+			cp[k] = v
+		}
+		cp["job-id"] = strconv.FormatInt(id, 10)
+		b, _ := json.Marshal(cp)
+		if _, err := tx.Exec(`UPDATE jobs SET meta = ? WHERE id = ?`, string(b), id); err != nil {
+			return Job{}, err
+		}
+	}
+	out, err := scanJob(tx.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ?`, id))
+	if err != nil {
+		return Job{}, err
+	}
+	return out, tx.Commit()
+}
+
+func (s *Store) GetJob(id int64) (Job, error) {
+	return scanJob(s.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ?`, id))
+}
+
+// ClaimNextJob atomically moves the oldest eligible pending job of the agent
+// to running. A job is ineligible while the same (agent, connection) already
+// has a running job. Returns nil, nil if nothing is claimable.
+func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
+	row := s.db.QueryRow(`UPDATE jobs SET status = 'running', started_at = ?1, last_activity = ?1
+		WHERE id = (SELECT p.id FROM jobs p WHERE p.agent_id = ?2 AND p.status = 'pending'
+			AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.agent_id = p.agent_id AND r.connection = p.connection AND r.status = 'running')
+			ORDER BY p.id LIMIT 1)
+		RETURNING `+jobCols, ms(now), agentID)
+	j, err := scanJob(row)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+// StartJob refreshes last_activity of a running job.
+func (s *Store) StartJob(id int64, now time.Time) error {
+	return s.requireRunning(`UPDATE jobs SET last_activity = ? WHERE id = ? AND status = 'running'`, id, ms(now), id)
+}
+
+func (s *Store) requireRunning(q string, id int64, args ...any) error {
+	res, err := s.db.Exec(q, args...)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	var st string
+	if err := s.db.QueryRow(`SELECT status FROM jobs WHERE id = ?`, id).Scan(&st); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	return ErrConflict
+}
+
+// AppendLog appends text to the job log (capped at 2 MiB keeping the tail)
+// and updates last_activity.
+func (s *Store) AppendLog(id int64, text string, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var cur string
+	if err := tx.QueryRow(`SELECT log FROM jobs WHERE id = ?`, id).Scan(&cur); errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	cur += text
+	if len(cur) > maxLogBytes {
+		cur = strings.TrimPrefix(cur, truncMarker)
+		tail := cur[len(cur)-(maxLogBytes-len(truncMarker)):]
+		for len(tail) > 0 && tail[0]&0xC0 == 0x80 { // don't start mid-rune
+			tail = tail[1:]
+		}
+		cur = truncMarker + tail
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET log = ?, last_activity = ? WHERE id = ?`, cur, ms(now), id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// FinishJob finishes a running job; any other state is ErrConflict.
+func (s *Store) FinishJob(id int64, fin protocol.JobFinish, now time.Time) error {
+	return s.requireRunning(`UPDATE jobs SET status = ?, finished_at = ?2, last_activity = ?2, size_bytes = ?, error = ?, sha256 = ?
+		WHERE id = ? AND status = 'running'`, id, fin.Status, ms(now), fin.SizeBytes, fin.Error, fin.Sha256, id)
+}
+
+func (s *Store) ListJobs(f JobFilter) ([]Job, error) {
+	var w []string
+	var args []any
+	if f.AgentID != nil {
+		w = append(w, "agent_id = ?")
+		args = append(args, *f.AgentID)
+	}
+	if f.TargetID != nil {
+		w = append(w, "target_id = ?")
+		args = append(args, *f.TargetID)
+	}
+	if f.Status != "" {
+		w = append(w, "status = ?")
+		args = append(args, f.Status)
+	}
+	if f.Kind != "" {
+		w = append(w, "kind = ?")
+		args = append(args, f.Kind)
+	}
+	if f.From != nil {
+		w = append(w, "created_at >= ?")
+		args = append(args, ms(*f.From))
+	}
+	if f.To != nil {
+		w = append(w, "created_at <= ?")
+		args = append(args, ms(*f.To))
+	}
+	q := `SELECT ` + jobCols + ` FROM jobs`
+	if len(w) > 0 {
+		q += ` WHERE ` + strings.Join(w, " AND ")
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	off := f.Offset
+	if off < 0 {
+		off = 0
+	}
+	q += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit, off)
+	return s.queryJobs(q, args...)
+}
+
+func (s *Store) queryJobs(q string, args ...any) ([]Job, error) {
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) HasActiveBackup(targetID int64) (bool, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE target_id = ? AND kind = 'backup' AND status IN ('pending','running')`, targetID).Scan(&n)
+	return n > 0, err
+}
+
+// ExpirePending marks pending jobs created before olderThan as expired.
+func (s *Store) ExpirePending(olderThan time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'expired' WHERE status = 'pending' AND created_at < ?`, ms(olderThan))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+// FailStale fails running jobs whose last activity is before inactiveSince.
+func (s *Store) FailStale(inactiveSince time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = 'agente parou de responder', finished_at = ?1
+		WHERE status = 'running' AND COALESCE(last_activity, started_at, created_at) < ?2`, ms(time.Now()), ms(inactiveSince))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
+}
+
+func (s *Store) SuccessfulBackups(targetID int64) ([]Job, error) {
+	return s.queryJobs(`SELECT `+jobCols+` FROM jobs WHERE target_id = ? AND kind = 'backup' AND status = 'success' AND deleted_at IS NULL
+		ORDER BY created_at DESC, id DESC`, targetID)
+}
+
+func (s *Store) MarkDeleted(id int64, now time.Time) error {
+	res, err := s.db.Exec(`UPDATE jobs SET deleted_at = ? WHERE id = ?`, ms(now), id)
+	return affectedOrNotFound(res, err)
+}
