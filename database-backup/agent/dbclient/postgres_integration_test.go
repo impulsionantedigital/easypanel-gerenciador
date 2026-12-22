@@ -41,7 +41,7 @@ func pgConn(t *testing.T, addr, password string) config.DBConn {
 // psql runs sql against db with the test connection and returns trimmed stdout.
 func psql(t *testing.T, c config.DBConn, db, sql string) string {
 	t.Helper()
-	cmd := exec.Command("psql", "-At", "-v", "ON_ERROR_STOP=1", "-h", c.Host, "-p", strconv.Itoa(c.Port), "-U", c.User, "-d", db, "-c", sql)
+	cmd := exec.Command("psql", "-At", "-v", "ON_ERROR_STOP=1", "-h", c.Host, "-p", strconv.Itoa(c.Port), "-U", c.User, "-d", conninfo(db), "-c", sql)
 	cmd.Env = append(os.Environ(), "PGPASSWORD="+c.Password)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -169,6 +169,31 @@ func TestPostgresDumpBadPassword(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), "authentication") {
 				t.Errorf("stderr = %q, want authentication", stderr.String())
+			}
+		})
+	}
+}
+
+func TestPostgresConninfoLikeName(t *testing.T) {
+	for _, tg := range pgTargets {
+		t.Run(tg.name, func(t *testing.T) {
+			c := pgConn(t, tg.addr(), "secret")
+			cl, _ := New(c)
+			var out, stderr bytes.Buffer
+			err := cl.Dump(context.Background(), "host=127.0.0.2 dbname=x", &out, &stderr)
+			if err == nil || !strings.Contains(stderr.String(), "does not exist") {
+				t.Errorf("err=%v stderr=%q, want 'does not exist'", err, stderr.String())
+			}
+			// literal name with quote round-trips through Recreate
+			db := uniqueName("it's=odd")
+			t.Cleanup(func() {
+				psql(t, c, "postgres", fmt.Sprintf(`DROP DATABASE IF EXISTS "%s" WITH (FORCE)`, strings.ReplaceAll(db, `"`, `""`)))
+			})
+			if err := cl.Recreate(context.Background(), db); err != nil {
+				t.Fatal(err)
+			}
+			if got := psql(t, c, db, `SELECT 1`); got != "1" {
+				t.Errorf("got %q", got)
 			}
 		})
 	}

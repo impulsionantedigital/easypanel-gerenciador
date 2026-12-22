@@ -17,11 +17,23 @@ import (
 type postgres struct{ c config.DBConn }
 
 func (p *postgres) env() []string {
-	return append(os.Environ(), "PGPASSWORD="+p.c.Password, "PGCONNECT_TIMEOUT=10")
+	var env []string
+	for _, k := range []string{"PATH", "HOME", "LANG", "LC_ALL", "TZ"} {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return append(env, "PGPASSWORD="+p.c.Password, "PGCONNECT_TIMEOUT=10")
+}
+
+// conninfo returns db as an escaped conninfo string so libpq never
+// interprets the name itself as a connection string.
+func conninfo(db string) string {
+	return "dbname='" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(db) + "'"
 }
 
 func (p *postgres) connArgs(db string) []string {
-	return []string{"-h", p.c.Host, "-p", strconv.Itoa(p.c.Port), "-U", p.c.User, "-d", db}
+	return []string{"-h", p.c.Host, "-p", strconv.Itoa(p.c.Port), "-U", p.c.User, "-d", conninfo(db)}
 }
 
 func (p *postgres) cmd(ctx context.Context, tool string, args ...string) *exec.Cmd {
@@ -71,11 +83,10 @@ func (p *postgres) Dump(ctx context.Context, db string, w io.Writer, stderr io.W
 	hf := &headerFilter{w: w}
 	cmd.Stdout, cmd.Stderr = hf, stderr
 	runErr := cmd.Run()
-	flushErr := hf.flush()
 	if runErr != nil {
 		return fmt.Errorf("pg_dump: %w", runErr)
 	}
-	return flushErr
+	return hf.flush()
 }
 
 // headerLimit bounds how much of the dump header is buffered for filtering.
@@ -110,7 +121,12 @@ func (h *headerFilter) flush() error {
 		return nil
 	}
 	h.done = true
-	out := bytes.Replace(h.buf, unsupportedSet, nil, 1)
+	out := h.buf
+	if bytes.HasPrefix(out, unsupportedSet) {
+		out = out[len(unsupportedSet):]
+	} else if i := bytes.Index(out, append([]byte("\n"), unsupportedSet...)); i >= 0 {
+		out = append(out[:i+1:i+1], out[i+1+len(unsupportedSet):]...)
+	}
 	h.buf = nil
 	_, err := h.w.Write(out)
 	return err
