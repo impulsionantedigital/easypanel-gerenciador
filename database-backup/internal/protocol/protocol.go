@@ -36,6 +36,8 @@ type Job struct {
 	S3Key      string  `json:"s3_key"`   // backup: destination; restore: source
 	// Meta: backup metadata (without db-version; the agent adds it).
 	Meta map[string]string `json:"meta,omitempty"`
+	// Sha256 (restore): expected lowercase hex SHA-256 of the stored gzip bytes.
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 const (
@@ -47,6 +49,8 @@ type JobFinish struct {
 	Status    string `json:"status"` // success|failed
 	SizeBytes int64  `json:"size_bytes"`
 	Error     string `json:"error,omitempty"`
+	// Sha256 (backup): lowercase hex SHA-256 of the gzip bytes stored in S3.
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 type LogChunk struct {

@@ -34,3 +34,21 @@ func TestConnectionJSONFields(t *testing.T) {
 		t.Fatalf("expected server_version, got %s", b)
 	}
 }
+
+func TestSha256JSONFields(t *testing.T) {
+	b, err := json.Marshal(Job{ID: 1, Kind: JobRestore, Sha256: "ab12"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"sha256":"ab12"`) {
+		t.Fatalf("job: expected sha256, got %s", b)
+	}
+	b, _ = json.Marshal(JobFinish{Status: StatusSuccess, Sha256: "cd34"})
+	if !strings.Contains(string(b), `"sha256":"cd34"`) {
+		t.Fatalf("finish: expected sha256, got %s", b)
+	}
+	b, _ = json.Marshal(JobFinish{Status: StatusFailed})
+	if strings.Contains(string(b), "sha256") {
+		t.Fatalf("empty sha256 should be omitted, got %s", b)
+	}
+}
