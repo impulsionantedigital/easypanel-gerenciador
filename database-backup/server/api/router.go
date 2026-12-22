@@ -3,18 +3,26 @@ package api
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/auth"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/scheduler"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/store"
 )
 
-// Deps are the router dependencies. Later tasks add Admin, Scheduler, S3, Web.
+// Deps are the router dependencies.
 type Deps struct {
 	Store         *store.Store
+	Admin         *auth.Admin // nil disables the admin API and UI
+	Scheduler     *scheduler.Scheduler
+	S3            ObjectPresigner
+	Web           fs.FS  // built SPA; may be nil
+	PublicURL     string // optional; used for CENTRAL_URL in the agent env block
 	Now           func() time.Time
 	OnJobFinished func(store.Job) // may be nil
 	LongPoll      time.Duration   // default 30s
@@ -42,6 +50,9 @@ func NewRouter(deps Deps) http.Handler {
 	r.Route("/api/agent", func(r chi.Router) {
 		mountAgent(r, &agentAPI{Deps: deps})
 	})
+	if deps.Admin != nil {
+		mountUI(r, &adminAPI{Deps: deps})
+	}
 	return r
 }
 
