@@ -253,7 +253,7 @@ func TestExpireAndStale(t *testing.T) {
 	// claim stale and fresh at different times
 	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Hour)), stale.ID)
 	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Second)), fresh.ID)
-	n, err := s.ExpirePending(t0.Add(-time.Hour), t0)
+	n, err := s.ExpirePending(t0.Add(-time.Hour), t0.Add(-3*time.Minute), t0)
 	if err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
 	}
@@ -264,7 +264,7 @@ func TestExpireAndStale(t *testing.T) {
 	o, _ := s.GetJob(old.ID)
 	st, _ := s.GetJob(stale.ID)
 	fr, _ := s.GetJob(fresh.ID)
-	if o.Status != StatusExpired || st.Status != StatusFailed || st.Error != "agente parou de responder" || st.FinishedAt == nil || !st.FinishedAt.Equal(t0) || fr.Status != StatusRunning {
+	if o.Status != StatusExpired || o.FinishedAt == nil || !o.FinishedAt.Equal(t0) || st.Status != StatusFailed || st.Error != "agente parou de responder" || st.FinishedAt == nil || !st.FinishedAt.Equal(t0) || fr.Status != StatusRunning {
 		t.Fatalf("%+v %+v %+v", o, st, fr)
 	}
 }

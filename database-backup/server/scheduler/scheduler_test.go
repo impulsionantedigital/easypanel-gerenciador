@@ -591,3 +591,87 @@ func TestRetentionCancelledStopsBeforeDelete(t *testing.T) {
 		t.Fatalf("deleted=%v", e.s3.deleted)
 	}
 }
+
+func TestPendingBehindRunningJobDoesNotExpireWhileAgentOnline(t *testing.T) {
+	e := newEnv(t)
+	tid := e.target.ID
+	if err := e.st.TouchAgentAt(e.agent.ID, "v", nil, t0.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	waiting, err := e.st.CreateJob(store.Job{AgentID: e.agent.ID, TargetID: &tid, Kind: protocol.JobBackup, Connection: "main", CreatedAt: t0.Add(-3 * time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sch.Sweep(t0)
+	if j, _ := e.st.GetJob(waiting.ID); j.Status != store.StatusPending {
+		t.Fatalf("online agent: status=%s, want pending", j.Status)
+	}
+	// agent goes silent: now it expires, with finished_at = now
+	later := t0.Add(10 * time.Minute)
+	e.sch.Sweep(later)
+	j, _ := e.st.GetJob(waiting.ID)
+	if j.Status != store.StatusExpired || j.FinishedAt == nil || !j.FinishedAt.Equal(later) {
+		t.Fatalf("offline agent: %+v", j)
+	}
+}
+
+func TestMissingTargetResumesAfterReload(t *testing.T) {
+	e := newEnv(t)
+	if err := e.st.SyncTargets(e.agent.ID, nil); err != nil { // database vanished
+		t.Fatal(err)
+	}
+	if err := e.sch.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if up := e.sch.Upcoming(10); len(up) != 0 {
+		t.Fatalf("missing target in upcoming: %v", up)
+	}
+	if _, err := e.sch.EnqueueBackup(mustTarget(t, e), TriggerSchedule, t0); !errors.Is(err, ErrTargetUnavailable) {
+		t.Fatalf("enqueue missing: %v", err)
+	}
+	// it reappears without any Reload: the existing entry must fire again
+	if err := e.st.SyncTargets(e.agent.ID, []protocol.Connection{{Name: "main", Type: protocol.DBPostgres, Databases: []string{"My-App"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if up := e.sch.Upcoming(10); len(up) != 1 || up[0].TargetID != e.target.ID {
+		t.Fatalf("upcoming after reappear: %v", up)
+	}
+	// and a Reload while it is missing keeps the entry
+	if err := e.st.SyncTargets(e.agent.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.sch.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.SyncTargets(e.agent.ID, []protocol.Connection{{Name: "main", Type: protocol.DBPostgres, Databases: []string{"My-App"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if up := e.sch.Upcoming(10); len(up) != 1 {
+		t.Fatalf("entry dropped by Reload while missing: %v", up)
+	}
+}
+
+func TestUpcomingSkipsRevokedAgents(t *testing.T) {
+	e := newEnv(t)
+	if err := e.sch.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.sch.Upcoming(10)) != 1 {
+		t.Fatal("setup")
+	}
+	if err := e.st.RevokeAgentAt(e.agent.ID, t0); err != nil {
+		t.Fatal(err)
+	}
+	if up := e.sch.Upcoming(10); len(up) != 0 {
+		t.Fatalf("revoked agent in upcoming: %v", up)
+	}
+}
+
+func mustTarget(t *testing.T, e *env) store.Target {
+	t.Helper()
+	tg, err := e.st.GetTarget(e.target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tg
+}

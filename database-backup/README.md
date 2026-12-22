@@ -36,7 +36,7 @@ docker build -f deploy/agent.Dockerfile  -t database-backup-agent  .
 ```
 
 - A imagem da central é `distroless/static:nonroot` (uid 65532), expõe `8080` e declara `VOLUME /data`. O banco de fusos horários vai embutido no binário, então `TZ=America/Sao_Paulo` funciona.
-- A imagem do agente é `debian:bookworm-slim` com `postgresql-client-17` (PGDG), `mariadb-client`, `ca-certificates` e `tzdata`, rodando como usuário `agent` (uid 10001). Restaurações usam `/tmp` para o arquivo temporário (veja "Integridade").
+- A imagem do agente é `debian:bookworm-slim` com `postgresql-client-18` (PGDG), `mariadb-client`, `ca-certificates` e `tzdata`, rodando como usuário `agent` (uid 10001). Restaurações usam `/tmp` para o arquivo temporário (veja "Integridade").
 
 ## Deploy da central no Easypanel
 
@@ -61,7 +61,7 @@ docker build -f deploy/agent.Dockerfile  -t database-backup-agent  .
 | `PUBLIC_URL` | vazio | URL pública usada no bloco de env do agente; sem ela é deduzida da requisição. |
 | `LISTEN_ADDR` | `:8080` | Endereço de escuta. |
 | `TRUST_PROXY` | `true` | Veja "Segurança". |
-| `JOB_PENDING_EXPIRY` | `1h` | Job pendente sem agente vira `expired` depois disso. |
+| `JOB_PENDING_EXPIRY` | `1h` | Job pendente cujo agente está offline (sem heartbeat há mais de 3 min) vira `expired` depois disso; jobs aguardando a vez atrás de outro job da mesma conexão, com o agente online, nunca expiram. |
 | `JOB_STALE_TIMEOUT` | `2h` | Job `running` sem sinal de vida vira `failed` ("agente parou de responder"). |
 | `SELF_BACKUP_CRON` | `0 3 * * *` | Agenda do backup da própria central. |
 | `SELF_BACKUP_RETENTION` | `14` | Quantos backups da central manter. |
@@ -120,14 +120,16 @@ DB_2_DATABASES=app,crm
 O restore **apaga e recria** o banco alvo. O usuário configurado precisa poder:
 
 - **MySQL/MariaDB**: `DROP`/`CREATE` em bancos, além de leitura para o dump (`SELECT`, `LOCK TABLES`, `SHOW VIEW`, `TRIGGER`, `EVENT`, `PROCESS` conforme o conteúdo). O root do serviço atende.
-- **PostgreSQL**: `CREATEDB`, ser dono do banco (ou superuser) e poder encerrar conexões ativas (`pg_terminate_backend`: superuser, ou membro de `pg_signal_backend`). O superuser do serviço atende.
+- **PostgreSQL** (servidor 13 ou superior): `CREATEDB`, ser dono do banco (ou superuser) e poder encerrar conexões ativas (`pg_terminate_backend`: superuser, ou membro de `pg_signal_backend`). O restore bloqueia novas conexões (`ALLOW_CONNECTIONS false`), encerra as ativas e usa `DROP DATABASE ... WITH (FORCE)`. O superuser do serviço atende.
+
+**Antes de restaurar, pare a aplicação** que usa o banco alvo (por exemplo, escalando o serviço para 0 no Easypanel). Pools de conexão que reconectam podem interferir: no Postgres as conexões são bloqueadas durante a recriação, mas no MySQL/MariaDB não há bloqueio equivalente, e uma aplicação que reconecta pode criar tabelas no banco novo e fazer o restore falhar no meio.
 
 ## Uso
 
 - **Servidores**: status online/offline, versão, revogação de token.
 - **Bancos**: ative um banco, defina o cron (presets e campo livre, com prévia), a pasta de destino, a retenção e use **Backup agora**. Bancos que sumiram do inventário ficam marcados como "não encontrado".
 - **Histórico**: filtros, logs, download e restauração.
-- **Restaurar**: escolha servidor/conexão/banco destino (pode ser outro banco ou outro servidor do mesmo tipo) e **digite o nome do banco alvo** para confirmar. A confirmação também é validada no servidor. O banco alvo é **apagado e recriado**; se o restore falhar no meio, o banco fica incompleto e o job mostra o erro.
+- **Restaurar**: escolha servidor/conexão/banco destino (pode ser outro banco ou outro servidor do mesmo tipo) e **digite o nome do banco alvo** para confirmar. A confirmação também é validada no servidor. O banco alvo é **apagado e recriado** (pare a aplicação antes); se o restore falhar no meio, o banco fica incompleto e o job mostra o erro.
 
 ### Chave no S3
 
@@ -183,7 +185,7 @@ Diariamente (`SELF_BACKUP_CRON`) a central faz uma cópia consistente do SQLite,
 make test               # testes unitários (go test ./...)
 make test-integration   # integração com bancos reais, dentro de um container na rede do compose
 make test-down          # derruba o compose de teste e apaga volumes de cache
-make test-agent-image   # constrói a imagem do agente e confere pg_dump 17, mysqldump e o usuário não-root
+make test-agent-image   # constrói a imagem do agente e confere pg_dump 18, mysqldump e o usuário não-root
 scripts/e2e.sh          # ponta a ponta com as imagens de produção; termina com "E2E OK"
 ```
 

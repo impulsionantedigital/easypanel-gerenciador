@@ -313,9 +313,13 @@ func (s *Store) HasActiveBackup(targetID int64) (bool, error) {
 	return n > 0, err
 }
 
-// ExpirePending marks pending jobs created before olderThan as expired.
-func (s *Store) ExpirePending(olderThan, now time.Time) (int, error) {
-	res, err := s.db.Exec(`UPDATE jobs SET status = 'expired' WHERE status = 'pending' AND created_at < ?`, ms(olderThan))
+// ExpirePending marks pending jobs created before olderThan as expired, but
+// only when their agent is offline (never seen, or last seen before
+// seenBefore). Jobs waiting behind a running job of an online agent stay pending.
+func (s *Store) ExpirePending(olderThan, seenBefore, now time.Time) (int, error) {
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'expired', finished_at = ?1
+		WHERE status = 'pending' AND created_at < ?2
+		AND agent_id IN (SELECT id FROM agents WHERE last_seen IS NULL OR last_seen < ?3)`, ms(now), ms(olderThan), ms(seenBefore))
 	if err != nil {
 		return 0, err
 	}

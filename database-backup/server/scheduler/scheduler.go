@@ -34,6 +34,8 @@ const (
 	TriggerManual   = "manual"
 
 	unackedAfter = 2 * time.Minute // Ruling H
+	// agentOfflineAfter mirrors the admin API's online window: pending jobs only expire for agents silent longer than this.
+	agentOfflineAfter = 3 * time.Minute
 )
 
 // ObjectStore is the subset of s3store.Store the scheduler needs.
@@ -143,7 +145,7 @@ func (s *Scheduler) Reload() error {
 	s.entries = map[int64]cron.EntryID{}
 	s.schedules = map[int64]cron.Schedule{}
 	for _, t := range targets {
-		if !t.Enabled || t.Missing {
+		if !t.Enabled { // missing targets stay scheduled: EnqueueBackup refuses them while missing, and they resume when they reappear
 			continue
 		}
 		sched, err := parser.Parse(t.Cron)
@@ -180,6 +182,7 @@ func (s *Scheduler) Upcoming(n int) []UpcomingRun {
 		}
 	}
 	s.mu.Unlock()
+	out = s.skipUnavailable(out)
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].At.Equal(out[j].At) {
 			return out[i].At.Before(out[j].At)
@@ -190,6 +193,34 @@ func (s *Scheduler) Upcoming(n int) []UpcomingRun {
 		out = out[:n]
 	}
 	return out
+}
+
+// skipUnavailable drops runs of missing targets and of targets of revoked
+// agents: they stay scheduled (so they resume if they reappear) but would not run.
+func (s *Scheduler) skipUnavailable(runs []UpcomingRun) []UpcomingRun {
+	targets, err := s.st.ListTargets()
+	if err != nil {
+		return runs
+	}
+	agents, err := s.st.ListAgents()
+	if err != nil {
+		return runs
+	}
+	revoked := map[int64]bool{}
+	for _, a := range agents {
+		revoked[a.ID] = a.Revoked
+	}
+	ok := map[int64]bool{}
+	for _, t := range targets {
+		ok[t.ID] = !t.Missing && !revoked[t.AgentID]
+	}
+	kept := runs[:0]
+	for _, r := range runs {
+		if ok[r.TargetID] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
 }
 
 // EnqueueBackup creates a pending backup job for t.
@@ -245,7 +276,7 @@ func (s *Scheduler) EnqueueBackup(t store.Target, trigger string, now time.Time)
 // Sweep expires old pending jobs, fails stale running ones and requeues
 // unacknowledged claims. Errors are logged.
 func (s *Scheduler) Sweep(now time.Time) {
-	if _, err := s.st.ExpirePending(now.Add(-s.cfg.PendingExpiry), now); err != nil {
+	if _, err := s.st.ExpirePending(now.Add(-s.cfg.PendingExpiry), now.Add(-agentOfflineAfter), now); err != nil {
 		log.Printf("scheduler: expire pending: %v", err)
 	}
 	if _, err := s.st.FailStale(now.Add(-s.cfg.StaleTimeout), now); err != nil {
