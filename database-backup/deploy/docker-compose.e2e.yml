@@ -1,0 +1,79 @@
+name: dbbackup-e2e
+x-s3: &s3
+  S3_BUCKET: e2e
+  S3_REGION: us-east-1
+  S3_ENDPOINT: http://minio:9000
+  AWS_ACCESS_KEY_ID: minioadmin
+  AWS_SECRET_ACCESS_KEY: secret123
+services:
+  minio:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    environment: {MINIO_ROOT_USER: minioadmin, MINIO_ROOT_PASSWORD: secret123}
+    healthcheck:
+      test: ["CMD-SHELL", "mc ready local || curl -sf http://localhost:9000/minio/health/live"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  minio-init:
+    image: bitnamilegacy/minio:2025.7.23-debian-12-r5
+    depends_on:
+      minio: {condition: service_healthy}
+    entrypoint: ["/bin/sh","-c","mc alias set local http://minio:9000 minioadmin secret123 && mc mb --ignore-existing local/e2e"]
+    restart: "no"
+  postgres17:
+    image: postgres:17
+    environment: {POSTGRES_PASSWORD: secret}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+  mysql8:
+    image: mysql:8
+    environment: {MYSQL_ROOT_PASSWORD: secret}
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -psecret --silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+  server:
+    image: dbbackup-e2e-server:e2e
+    build: {context: .., dockerfile: deploy/server.Dockerfile}
+    depends_on:
+      minio-init: {condition: service_completed_successfully}
+    environment:
+      <<: *s3
+      ADMIN_USER: admin
+      ADMIN_PASSWORD: e2e-admin-password
+      SESSION_SECRET: e2e-session-secret-0123456789abcdef-xyz
+      TZ: America/Sao_Paulo
+      TRUST_PROXY: "false"
+    volumes: ["server-data:/data"]
+    ports: ["127.0.0.1:18080:8080"]
+  agent:
+    image: dbbackup-e2e-agent:e2e
+    build: {context: .., dockerfile: deploy/agent.Dockerfile}
+    profiles: ["agent"]
+    depends_on:
+      server: {condition: service_started}
+      postgres17: {condition: service_healthy}
+      mysql8: {condition: service_healthy}
+    environment:
+      <<: *s3
+      CENTRAL_URL: http://server:8080
+      ALLOW_INSECURE_CENTRAL: "true"
+      AGENT_TOKEN: ${AGENT_TOKEN:-}
+      DB_1_NAME: pg
+      DB_1_TYPE: postgres
+      DB_1_HOST: postgres17
+      DB_1_USER: postgres
+      DB_1_PASSWORD: secret
+      DB_1_DATABASES: "*"
+      DB_2_NAME: my
+      DB_2_TYPE: mysql
+      DB_2_HOST: mysql8
+      DB_2_USER: root
+      DB_2_PASSWORD: secret
+      DB_2_DATABASES: "*"
+volumes:
+  server-data:

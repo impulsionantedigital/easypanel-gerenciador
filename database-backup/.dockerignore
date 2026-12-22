@@ -1,0 +1,8 @@
+.git
+**/node_modules
+server/web/dist/*
+!server/web/dist/.gitkeep
+**/*.test
+**/coverage
+.DS_Store
+README.md

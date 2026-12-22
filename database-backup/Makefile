@@ -2,7 +2,7 @@ COMPOSE := docker compose -f deploy/docker-compose.test.yml
 RUNNER  := dbbackup-test-runner
 NETWORK := dbbackup-test_default
 
-.PHONY: test test-integration test-down
+.PHONY: test test-integration test-down test-agent-image
 
 test:
 	go test ./...
@@ -20,3 +20,11 @@ test-integration:
 test-down:
 	$(COMPOSE) down -v
 	-docker volume rm dbbackup-test-gocache dbbackup-test-buildcache
+
+# Confere as versões dos clientes na imagem do agente (a verificação real de dump/restore é scripts/e2e.sh).
+test-agent-image:
+	docker build -q -t dbbackup-agent-check -f deploy/agent.Dockerfile .
+	docker run --rm --entrypoint pg_dump dbbackup-agent-check --version | grep -q ' 17\.'
+	docker run --rm --entrypoint mysqldump dbbackup-agent-check --version
+	docker run --rm --entrypoint id dbbackup-agent-check -u | grep -qx 10001
+	docker image rm dbbackup-agent-check
