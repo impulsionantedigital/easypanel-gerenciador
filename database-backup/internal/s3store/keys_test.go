@@ -23,9 +23,6 @@ func TestKeys(t *testing.T) {
 			t.Errorf("tpl %q: got %q want %q", c.tpl, got, c.want)
 		}
 	}
-	if got := SelfBackupKey(ts); got != "_central/2026-12-22.db.gz" {
-		t.Errorf("self key %q", got)
-	}
 }
 
 func TestBuildBackupKeyRandomSuffix(t *testing.T) {

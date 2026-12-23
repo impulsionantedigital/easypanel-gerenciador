@@ -53,7 +53,7 @@ wait_job() { # wait_job ID -> falha se não terminar com success em 180s
 
 echo "==> build e subida de minio, bancos e central"
 "${DC[@]}" build --quiet >/dev/null
-"${DC[@]}" up -d --wait minio postgres17 mysql8 server
+"${DC[@]}" up -d --wait minio central-db postgres17 mysql8 server
 "${DC[@]}" up minio-init >/dev/null
 
 echo "==> login e cadastro do agente"
@@ -109,5 +109,14 @@ run_case() { # run_case CONN "SQL de contagem" "SQL de inserção extra"
 
 run_case pg "SELECT count(*) FROM t" "INSERT INTO t VALUES (99,'extra')"
 run_case my "SELECT count(*) FROM t" "INSERT INTO t VALUES (99,'extra')"
+
+echo "==> recriar o container da central e conferir que os dados continuam no Postgres"
+"${DC[@]}" up -d --force-recreate --no-deps server
+for _ in $(seq 1 30); do curl -s -o /dev/null "$BASE/" && break; sleep 1; done
+[ "$(api GET /api/admin/agents | jqf -r '[.[] | select(.name=="e2e")] | length')" = 1 ] \
+  || { echo "servidor e2e sumiu após recriar a central"; exit 1; }
+[ "$(api GET "/api/admin/jobs/$(api GET '/api/admin/jobs?limit=1' | jqf -r '.[0].id')" | jqf -r .status)" = success ] \
+  || { echo "histórico de jobs perdido após recriar a central"; exit 1; }
+echo "==> persistência OK"
 
 echo "E2E OK"

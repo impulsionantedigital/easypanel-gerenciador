@@ -94,14 +94,10 @@ func (s *Store) CreateJob(j Job) (Job, error) {
 	if j.TargetID != nil {
 		tid = *j.TargetID
 	}
-	res, err := tx.Exec(`INSERT INTO jobs (agent_id, target_id, kind, connection, database, s3_key, meta, status, trigger, created_at, size_bytes, sha256)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		j.AgentID, tid, string(j.Kind), j.Connection, j.Database, j.S3Key, string(meta), j.Status, j.Trigger, ms(j.CreatedAt), j.SizeBytes, j.Sha256)
-	if err != nil {
-		return Job{}, err
-	}
-	id, err := res.LastInsertId()
-	if err != nil {
+	var id int64
+	if err := tx.QueryRow(`INSERT INTO jobs (agent_id, target_id, kind, connection, database, s3_key, meta, status, trigger, created_at, size_bytes, sha256)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+		j.AgentID, tid, string(j.Kind), j.Connection, j.Database, j.S3Key, string(meta), j.Status, j.Trigger, ms(j.CreatedAt), j.SizeBytes, j.Sha256).Scan(&id); err != nil {
 		return Job{}, err
 	}
 	if j.Meta != nil {
@@ -114,11 +110,11 @@ func (s *Store) CreateJob(j Job) (Job, error) {
 		if err != nil {
 			return Job{}, err
 		}
-		if _, err := tx.Exec(`UPDATE jobs SET meta = ? WHERE id = ?`, string(b), id); err != nil {
+		if _, err := tx.Exec(`UPDATE jobs SET meta = $1 WHERE id = $2`, string(b), id); err != nil {
 			return Job{}, err
 		}
 	}
-	out, err := scanJob(tx.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ?`, id))
+	out, err := scanJob(tx.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = $1`, id))
 	if err != nil {
 		return Job{}, err
 	}
@@ -126,16 +122,26 @@ func (s *Store) CreateJob(j Job) (Job, error) {
 }
 
 func (s *Store) GetJob(id int64) (Job, error) {
-	return scanJob(s.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = ?`, id))
+	return scanJob(s.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE id = $1`, id))
 }
 
 // ClaimNextJob atomically moves the oldest eligible pending job of the agent
 // to running. A job is ineligible while the same (agent, connection) already
-// has a running job. Returns nil, nil if nothing is claimable.
+// has a running job. Returns nil, nil if nothing is claimable. Claims of the
+// same agent are serialized by an advisory lock, so two concurrent claims
+// never start two jobs on one connection.
 func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
-	row := s.db.QueryRow(`UPDATE jobs SET status = 'running', started_at = ?1, last_activity = ?1
-		WHERE id = (SELECT p.id FROM jobs p WHERE p.agent_id = ?2 AND p.status = 'pending'
-			AND EXISTS (SELECT 1 FROM agents a WHERE a.id = p.agent_id AND a.revoked = 0)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := lockAgent(tx, agentID); err != nil {
+		return nil, err
+	}
+	row := tx.QueryRow(`UPDATE jobs SET status = 'running', started_at = $1, last_activity = $1
+		WHERE id = (SELECT p.id FROM jobs p WHERE p.agent_id = $2 AND p.status = 'pending'
+			AND EXISTS (SELECT 1 FROM agents a WHERE a.id = p.agent_id AND NOT a.revoked)
 			AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.agent_id = p.agent_id AND r.connection = p.connection AND r.status = 'running')
 			ORDER BY p.created_at, p.id LIMIT 1)
 		RETURNING `+jobCols, ms(now), agentID)
@@ -146,12 +152,15 @@ func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return &j, nil
 }
 
 // StartJob refreshes last_activity of a running job owned by agentID.
 func (s *Store) StartJob(agentID, id int64, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE jobs SET last_activity = ?, acked = 1 WHERE id = ? AND agent_id = ? AND status = 'running'`, ms(now), id, agentID)
+	res, err := s.db.Exec(`UPDATE jobs SET last_activity = $1, acked = TRUE WHERE id = $2 AND agent_id = $3 AND status = 'running'`, ms(now), id, agentID)
 	if err != nil {
 		return err
 	}
@@ -162,7 +171,7 @@ func (s *Store) StartJob(agentID, id int64, now time.Time) error {
 // and never acknowledged via StartJob to pending (the claim response was lost).
 func (s *Store) RequeueUnacked(claimedBefore, now time.Time) (int, error) {
 	res, err := s.db.Exec(`UPDATE jobs SET status = 'pending', started_at = NULL, last_activity = NULL
-		WHERE status = 'running' AND acked = 0 AND started_at < ?`, ms(claimedBefore))
+		WHERE status = 'running' AND NOT acked AND started_at < $1`, ms(claimedBefore))
 	if err != nil {
 		return 0, err
 	}
@@ -177,7 +186,7 @@ func (s *Store) runningResult(res sql.Result, agentID, id int64) error {
 		return nil
 	}
 	var owner int64
-	if err := s.db.QueryRow(`SELECT agent_id FROM jobs WHERE id = ?`, id).Scan(&owner); errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.QueryRow(`SELECT agent_id FROM jobs WHERE id = $1`, id).Scan(&owner); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
@@ -198,7 +207,7 @@ func (s *Store) AppendLog(agentID, id int64, text string, now time.Time) error {
 	defer tx.Rollback()
 	var cur, status string
 	var owner int64
-	if err := tx.QueryRow(`SELECT log, status, agent_id FROM jobs WHERE id = ?`, id).Scan(&cur, &status, &owner); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRow(`SELECT log, status, agent_id FROM jobs WHERE id = $1 FOR UPDATE`, id).Scan(&cur, &status, &owner); errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	} else if err != nil {
 		return err
@@ -218,7 +227,7 @@ func (s *Store) AppendLog(agentID, id int64, text string, now time.Time) error {
 		}
 		cur = truncMarker + tail
 	}
-	res, err := tx.Exec(`UPDATE jobs SET log = ?, last_activity = ? WHERE id = ? AND agent_id = ? AND status = 'running'`, cur, ms(now), id, agentID)
+	res, err := tx.Exec(`UPDATE jobs SET log = $1, last_activity = $2 WHERE id = $3 AND agent_id = $4 AND status = 'running'`, cur, ms(now), id, agentID)
 	if err != nil {
 		return err
 	}
@@ -234,9 +243,9 @@ func (s *Store) FinishJob(agentID, id int64, fin protocol.JobFinish, now time.Ti
 	if fin.Status != protocol.StatusSuccess && fin.Status != protocol.StatusFailed {
 		return ErrInvalid
 	}
-	res, err := s.db.Exec(`UPDATE jobs SET status = ?, finished_at = ?, last_activity = ?, size_bytes = ?, error = ?, sha256 = COALESCE(NULLIF(?, ''), sha256)
-		WHERE id = ? AND agent_id = ? AND status = 'running'`,
-		fin.Status, ms(now), ms(now), fin.SizeBytes, fin.Error, fin.Sha256, id, agentID)
+	res, err := s.db.Exec(`UPDATE jobs SET status = $1, finished_at = $2, last_activity = $2, size_bytes = $3, error = $4, sha256 = COALESCE(NULLIF($5::text, ''), sha256)
+		WHERE id = $6 AND agent_id = $7 AND status = 'running'`,
+		string(fin.Status), ms(now), fin.SizeBytes, fin.Error, fin.Sha256, id, agentID)
 	if err != nil {
 		return err
 	}
@@ -246,29 +255,27 @@ func (s *Store) FinishJob(agentID, id int64, fin protocol.JobFinish, now time.Ti
 func (s *Store) ListJobs(f JobFilter) ([]Job, error) {
 	var w []string
 	var args []any
+	add := func(cond string, v any) {
+		args = append(args, v)
+		w = append(w, cond+" $"+strconv.Itoa(len(args)))
+	}
 	if f.AgentID != nil {
-		w = append(w, "agent_id = ?")
-		args = append(args, *f.AgentID)
+		add("agent_id =", *f.AgentID)
 	}
 	if f.TargetID != nil {
-		w = append(w, "target_id = ?")
-		args = append(args, *f.TargetID)
+		add("target_id =", *f.TargetID)
 	}
 	if f.Status != "" {
-		w = append(w, "status = ?")
-		args = append(args, f.Status)
+		add("status =", f.Status)
 	}
 	if f.Kind != "" {
-		w = append(w, "kind = ?")
-		args = append(args, f.Kind)
+		add("kind =", f.Kind)
 	}
 	if f.From != nil {
-		w = append(w, "created_at >= ?")
-		args = append(args, ms(*f.From))
+		add("created_at >=", ms(*f.From))
 	}
 	if f.To != nil {
-		w = append(w, "created_at <= ?")
-		args = append(args, ms(*f.To))
+		add("created_at <=", ms(*f.To))
 	}
 	q := `SELECT ` + jobCols + ` FROM jobs`
 	if len(w) > 0 {
@@ -285,7 +292,7 @@ func (s *Store) ListJobs(f JobFilter) ([]Job, error) {
 	if off < 0 {
 		off = 0
 	}
-	q += ` ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
+	q += ` ORDER BY created_at DESC, id DESC LIMIT $` + strconv.Itoa(len(args)+1) + ` OFFSET $` + strconv.Itoa(len(args)+2)
 	args = append(args, limit, off)
 	return s.queryJobs(q, args...)
 }
@@ -309,7 +316,7 @@ func (s *Store) queryJobs(q string, args ...any) ([]Job, error) {
 
 func (s *Store) HasActiveBackup(targetID int64) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE target_id = ? AND kind = 'backup' AND status IN ('pending','running')`, targetID).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM jobs WHERE target_id = $1 AND kind = 'backup' AND status IN ('pending','running')`, targetID).Scan(&n)
 	return n > 0, err
 }
 
@@ -317,9 +324,9 @@ func (s *Store) HasActiveBackup(targetID int64) (bool, error) {
 // only when their agent is offline (never seen, or last seen before
 // seenBefore). Jobs waiting behind a running job of an online agent stay pending.
 func (s *Store) ExpirePending(olderThan, seenBefore, now time.Time) (int, error) {
-	res, err := s.db.Exec(`UPDATE jobs SET status = 'expired', finished_at = ?1
-		WHERE status = 'pending' AND created_at < ?2
-		AND agent_id IN (SELECT id FROM agents WHERE last_seen IS NULL OR last_seen < ?3)`, ms(now), ms(olderThan), ms(seenBefore))
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'expired', finished_at = $1
+		WHERE status = 'pending' AND created_at < $2
+		AND agent_id IN (SELECT id FROM agents WHERE last_seen IS NULL OR last_seen < $3)`, ms(now), ms(olderThan), ms(seenBefore))
 	if err != nil {
 		return 0, err
 	}
@@ -329,8 +336,8 @@ func (s *Store) ExpirePending(olderThan, seenBefore, now time.Time) (int, error)
 
 // FailStale fails running jobs whose last activity is before inactiveSince.
 func (s *Store) FailStale(inactiveSince, now time.Time) (int, error) {
-	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = 'agente parou de responder', finished_at = ?1
-		WHERE status = 'running' AND COALESCE(last_activity, started_at, created_at) < ?2`, ms(now), ms(inactiveSince))
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = 'agente parou de responder', finished_at = $1
+		WHERE status = 'running' AND COALESCE(last_activity, started_at, created_at) < $2`, ms(now), ms(inactiveSince))
 	if err != nil {
 		return 0, err
 	}
@@ -339,19 +346,19 @@ func (s *Store) FailStale(inactiveSince, now time.Time) (int, error) {
 }
 
 func (s *Store) SuccessfulBackups(targetID int64) ([]Job, error) {
-	return s.queryJobs(`SELECT `+jobCols+` FROM jobs WHERE target_id = ? AND kind = 'backup' AND status = 'success' AND deleted_at IS NULL
+	return s.queryJobs(`SELECT `+jobCols+` FROM jobs WHERE target_id = $1 AND kind = 'backup' AND status = 'success' AND deleted_at IS NULL
 		ORDER BY created_at DESC, id DESC`, targetID)
 }
 
 func (s *Store) MarkDeleted(id int64, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE jobs SET deleted_at = ? WHERE id = ?`, ms(now), id)
+	res, err := s.db.Exec(`UPDATE jobs SET deleted_at = $1 WHERE id = $2`, ms(now), id)
 	return affectedOrNotFound(res, err)
 }
 
 // FailUnverified marks a successful job as failed because its backup could not
 // be verified in S3. It is a no-op error (ErrConflict) unless status is success.
 func (s *Store) FailUnverified(id int64, reason string, now time.Time) error {
-	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = ? WHERE id = ? AND status = 'success'`,
+	res, err := s.db.Exec(`UPDATE jobs SET status = 'failed', error = $1 WHERE id = $2 AND status = 'success'`,
 		"backup não verificado no S3: "+reason, id)
 	if err != nil {
 		return err

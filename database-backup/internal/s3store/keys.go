@@ -9,7 +9,8 @@ import (
 
 const defaultFolderTpl = "{servidor}/{conexao}"
 
-// reservedPrefix is the namespace of the central's self-backups.
+// reservedPrefix was the namespace of the central's former SQLite self-backups;
+// it stays reserved so old objects under it are never mixed with new backups.
 const reservedPrefix = "_central"
 
 // sanitizeSegment makes v safe as a single key path segment.
@@ -50,9 +51,4 @@ func BuildBackupKeyWithSuffix(folderTpl, server, conn, db string, t time.Time, s
 		parts[0] = "_" + parts[0]
 	}
 	return strings.Join(parts, "/")
-}
-
-// SelfBackupKey is the key of the central's SQLite self-backup for day t.
-func SelfBackupKey(t time.Time) string {
-	return reservedPrefix + "/" + t.Format("2006-01-02") + ".db.gz"
 }

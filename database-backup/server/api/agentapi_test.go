@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/testenv"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/auth"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/store"
 )
@@ -28,7 +28,7 @@ type env struct {
 
 func newEnv(t *testing.T, longPoll time.Duration) *env {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(testenv.PostgresDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}

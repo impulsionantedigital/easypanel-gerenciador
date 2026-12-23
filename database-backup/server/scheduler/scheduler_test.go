@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/s3store"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/testenv"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/store"
 )
 
@@ -66,7 +66,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(testenv.PostgresDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func newEnv(t *testing.T) *env {
 	}
 	e := &env{st: st, s3: &fakeS3{sizes: map[string]int64{}}, agent: a, target: tg, now: t0}
 	e.sch = New(st, e.s3, loc, Config{
-		PendingExpiry: time.Hour, StaleTimeout: 2 * time.Hour, SelfBackupRetention: 2,
+		PendingExpiry: time.Hour, StaleTimeout: 2 * time.Hour,
 		Now: func() time.Time { return e.now },
 	})
 	return e
@@ -468,28 +468,6 @@ func TestReloadAndUpcoming(t *testing.T) {
 	}
 	if got := e.sch.Upcoming(1); len(got) != 1 {
 		t.Errorf("limit: %v", got)
-	}
-}
-
-func TestPruneSelfBackupsSafety(t *testing.T) {
-	e := newEnv(t)
-	fresh := "_central/2026-12-22.db.gz"
-	e.s3.list = []s3store.Object{
-		{Key: "_central/2026-12-18.db.gz"}, {Key: "_central/2026-12-19.db.gz"},
-		{Key: "_central/zzz"}, {Key: "_central/2099-01-01.db.gz"}, {Key: fresh},
-	}
-	if err := e.sch.pruneSelfBackups(context.Background(), fresh); err != nil {
-		t.Fatal(err)
-	}
-	got := map[string]bool{}
-	for _, k := range e.s3.deleted {
-		got[k] = true
-	}
-	if got[fresh] || got["_central/zzz"] {
-		t.Fatalf("deleted protected key: %v", e.s3.deleted)
-	}
-	if !got["_central/2026-12-18.db.gz"] || !got["_central/2026-12-19.db.gz"] || got["_central/2099-01-01.db.gz"] {
-		t.Fatalf("deleted=%v", e.s3.deleted)
 	}
 }
 

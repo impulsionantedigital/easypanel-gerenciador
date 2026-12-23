@@ -1,5 +1,5 @@
-// Package scheduler enqueues cron backups, sweeps stale jobs, applies
-// retention and backs up the central SQLite database.
+// Package scheduler enqueues cron backups, sweeps stale jobs and applies
+// retention.
 package scheduler
 
 import (
@@ -43,13 +43,10 @@ type ObjectStore interface {
 	Upload(ctx context.Context, key string, r io.Reader, meta map[string]string) (int64, error)
 	Delete(ctx context.Context, key string) error
 	Head(ctx context.Context, key string) (map[string]string, int64, error)
-	ListPrefix(ctx context.Context, prefix string) ([]s3store.Object, error)
 }
 
 type Config struct {
 	PendingExpiry, StaleTimeout time.Duration
-	SelfBackupCron              string
-	SelfBackupRetention         int
 	// Now is the clock; defaults to time.Now.
 	Now func() time.Time
 }
@@ -102,7 +99,7 @@ func New(st *store.Store, s3 ObjectStore, loc *time.Location, cfg Config) *Sched
 
 func (s *Scheduler) now() time.Time { return s.cfg.Now() }
 
-// Start runs the cron, the minute sweep and the self-backup until ctx is done.
+// Start runs the cron and the minute sweep until ctx is done.
 func (s *Scheduler) Start(ctx context.Context) {
 	s.mu.Lock()
 	if s.started {
@@ -116,15 +113,6 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 	if _, err := s.cron.AddFunc("* * * * *", func() { s.Sweep(s.now()) }); err != nil {
 		log.Printf("scheduler: sweep: %v", err)
-	}
-	if s.cfg.SelfBackupCron != "" {
-		if _, err := s.cron.AddFunc(s.cfg.SelfBackupCron, func() {
-			if err := s.SelfBackup(ctx, s.now()); err != nil {
-				log.Printf("scheduler: self-backup: %v", err)
-			}
-		}); err != nil {
-			log.Printf("scheduler: self-backup cron %q: %v", s.cfg.SelfBackupCron, err)
-		}
 	}
 	s.cron.Start()
 	<-ctx.Done()
