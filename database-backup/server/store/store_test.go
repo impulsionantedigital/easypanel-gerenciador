@@ -2,8 +2,6 @@ package store
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,13 +9,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/testenv"
 )
 
 var t0 = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	s, err := Open(testenv.PostgresDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,12 +33,19 @@ func newAgent(t *testing.T, s *Store) Agent {
 	return a
 }
 
+func mustExec(t *testing.T, s *Store, q string, args ...any) {
+	t.Helper()
+	if _, err := s.db.Exec(q, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func conn(name string, dbs ...string) protocol.Connection {
 	return protocol.Connection{Name: name, Type: protocol.DBPostgres, Databases: dbs}
 }
 
 func TestOpenIdempotentAndAgents(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "x.db")
+	p := testenv.PostgresDSN(t)
 	s, err := Open(p)
 	if err != nil {
 		t.Fatal(err)
@@ -251,8 +257,8 @@ func TestExpireAndStale(t *testing.T) {
 	stale := mkJob(t, s, a.ID, "y", t0.Add(-3*time.Hour))
 	fresh := mkJob(t, s, a.ID, "z", t0.Add(-3*time.Hour))
 	// claim stale and fresh at different times
-	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Hour)), stale.ID)
-	s.db.Exec(`UPDATE jobs SET status='running', last_activity=? WHERE id=?`, ms(t0.Add(-time.Second)), fresh.ID)
+	mustExec(t, s, `UPDATE jobs SET status='running', last_activity=$1 WHERE id=$2`, ms(t0.Add(-time.Hour)), stale.ID)
+	mustExec(t, s, `UPDATE jobs SET status='running', last_activity=$1 WHERE id=$2`, ms(t0.Add(-time.Second)), fresh.ID)
 	n, err := s.ExpirePending(t0.Add(-time.Hour), t0.Add(-3*time.Minute), t0)
 	if err != nil || n != 1 {
 		t.Fatalf("%d %v", n, err)
@@ -322,7 +328,7 @@ func TestListFilterAndBackups(t *testing.T) {
 		t.Fatal("expected active")
 	}
 	for _, id := range ids {
-		s.db.Exec(`UPDATE jobs SET status='success' WHERE id=?`, id)
+		mustExec(t, s, `UPDATE jobs SET status='success' WHERE id=$1`, id)
 	}
 	if ok, _ := s.HasActiveBackup(tid); ok {
 		t.Fatal("no active expected")
@@ -414,16 +420,28 @@ func TestAppendLogUTF8Cut(t *testing.T) {
 	}
 }
 
-func TestOpenPathWithSpecialChars(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "a#b?c%d.db")
-	s, err := Open(p)
-	if err != nil {
-		t.Fatal(err)
+// Two centrals starting together must not both apply the migrations.
+func TestOpenConcurrentMigrate(t *testing.T) {
+	dsn := testenv.PostgresDSN(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := Open(dsn)
+			if err == nil {
+				s.Close()
+			}
+			errs <- err
+		}()
 	}
-	s.CreateAgent("x", []byte("h"))
-	s.Close()
-	if _, err := os.Stat(p); err != nil {
-		t.Fatal(err)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

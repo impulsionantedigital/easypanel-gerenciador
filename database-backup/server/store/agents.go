@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
@@ -28,15 +27,13 @@ func scanAgent(r scanner) (Agent, error) {
 	var a Agent
 	var ls sql.NullInt64
 	var inv string
-	var rev int
-	if err := r.Scan(&a.ID, &a.Name, &a.TokenHash, &ls, &a.Version, &inv, &rev); err != nil {
+	if err := r.Scan(&a.ID, &a.Name, &a.TokenHash, &ls, &a.Version, &inv, &a.Revoked); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Agent{}, ErrNotFound
 		}
 		return Agent{}, err
 	}
 	a.LastSeen = fromMs(ls)
-	a.Revoked = rev != 0
 	if err := json.Unmarshal([]byte(inv), &a.Inventory); err != nil {
 		return Agent{}, err
 	}
@@ -44,26 +41,19 @@ func scanAgent(r scanner) (Agent, error) {
 }
 
 func (s *Store) CreateAgent(name string, tokenHash []byte) (Agent, error) {
-	res, err := s.db.Exec(`INSERT INTO agents (name, token_hash) VALUES (?, ?)`, name, tokenHash)
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed: agents.name") {
-			return Agent{}, ErrConflict
-		}
-		return Agent{}, err
+	a, err := scanAgent(s.db.QueryRow(`INSERT INTO agents (name, token_hash) VALUES ($1, $2) RETURNING `+agentCols, name, tokenHash))
+	if isUniqueViolation(err, "agents_name_key") {
+		return Agent{}, ErrConflict
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return Agent{}, err
-	}
-	return s.GetAgent(id)
+	return a, err
 }
 
 func (s *Store) GetAgent(id int64) (Agent, error) {
-	return scanAgent(s.db.QueryRow(`SELECT `+agentCols+` FROM agents WHERE id = ?`, id))
+	return scanAgent(s.db.QueryRow(`SELECT `+agentCols+` FROM agents WHERE id = $1`, id))
 }
 
 func (s *Store) AgentByTokenHash(h []byte) (Agent, error) {
-	return scanAgent(s.db.QueryRow(`SELECT `+agentCols+` FROM agents WHERE token_hash = ?`, h))
+	return scanAgent(s.db.QueryRow(`SELECT `+agentCols+` FROM agents WHERE token_hash = $1`, h))
 }
 
 func (s *Store) ListAgents() ([]Agent, error) {
@@ -92,12 +82,12 @@ func (s *Store) RevokeAgentAt(id int64, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE agents SET revoked = 1 WHERE id = ?`, id)
+	res, err := tx.Exec(`UPDATE agents SET revoked = TRUE WHERE id = $1`, id)
 	if err := affectedOrNotFound(res, err); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET status = 'failed', error = 'agente revogado', finished_at = ?
-		WHERE agent_id = ? AND status = 'pending'`, ms(now), id); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET status = 'failed', error = 'agente revogado', finished_at = $1
+		WHERE agent_id = $2 AND status = 'pending'`, ms(now), id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -117,7 +107,7 @@ func (s *Store) TouchAgentAt(id int64, version string, inv []protocol.Connection
 	if err != nil {
 		return err
 	}
-	res, err := s.db.Exec(`UPDATE agents SET last_seen = ?, version = ?, inventory = ? WHERE id = ?`,
+	res, err := s.db.Exec(`UPDATE agents SET last_seen = $1, version = $2, inventory = $3 WHERE id = $4`,
 		ms(now), version, string(b), id)
 	return affectedOrNotFound(res, err)
 }

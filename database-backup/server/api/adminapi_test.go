@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/protocol"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/s3store"
+	"github.com/improvebytech/easypanel-gerenciador/database-backup/internal/testenv"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/auth"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/scheduler"
 	"github.com/improvebytech/easypanel-gerenciador/database-backup/server/store"
@@ -78,7 +78,7 @@ func must(t *testing.T, err error) {
 
 func newAdminEnv(t *testing.T) *aenv {
 	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(testenv.PostgresDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +700,7 @@ func TestSPATraversal(t *testing.T) {
 }
 
 func TestLongPollReturnsOnServerContextCancel(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(testenv.PostgresDSN(t))
 	must(t, err)
 	defer st.Close()
 	plain, hash := auth.NewAgentToken()
@@ -760,7 +760,7 @@ func TestFinishHookTrackedByWaitGroup(t *testing.T) {
 }
 
 func TestSPAMissingIndexReturns503(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "db.sqlite"))
+	st, err := store.Open(testenv.PostgresDSN(t))
 	if err != nil {
 		t.Fatal(err)
 	}

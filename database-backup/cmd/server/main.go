@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"syscall"
@@ -64,13 +63,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	selfCron := getenv("SELF_BACKUP_CRON", "0 3 * * *")
-	if err := scheduler.ValidateCron(selfCron); err != nil {
-		return fmt.Errorf("SELF_BACKUP_CRON inválido: %w", err)
-	}
-	selfRet, err := strconv.Atoi(getenv("SELF_BACKUP_RETENTION", "14"))
-	if err != nil || selfRet < 1 {
-		return errors.New("SELF_BACKUP_RETENTION inválido: use um inteiro >= 1")
+	dsn := os.Getenv("DATABASE_URL")
+	if dsn == "" {
+		return errors.New("DATABASE_URL obrigatória: URL do PostgreSQL da central (ex.: postgres://usuario:senha@host:5432/banco?sslmode=disable)")
 	}
 	trustProxy, err := strconv.ParseBool(getenv("TRUST_PROXY", "true"))
 	if err != nil {
@@ -92,11 +87,7 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("s3: %w", err)
 	}
-	dataDir := getenv("DATA_DIR", "/data")
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return fmt.Errorf("DATA_DIR: %w", err)
-	}
-	st, err := store.Open(filepath.Join(dataDir, "backup.db"))
+	st, err := store.OpenContext(ctx, dsn, 60*time.Second)
 	if err != nil {
 		return fmt.Errorf("abrir banco: %w", err)
 	}
@@ -104,7 +95,6 @@ func run() error {
 
 	sch := scheduler.New(st, s3, loc, scheduler.Config{
 		PendingExpiry: pending, StaleTimeout: stale,
-		SelfBackupCron: selfCron, SelfBackupRetention: selfRet,
 	})
 	if err := sch.Reload(); err != nil {
 		return fmt.Errorf("scheduler: %w", err)
@@ -135,7 +125,7 @@ func run() error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	slog.Info("server started", "addr", srv.Addr, "data_dir", dataDir, "tz", loc.String())
+	slog.Info("server started", "addr", srv.Addr, "tz", loc.String())
 
 	var runErr error
 	select {

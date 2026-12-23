@@ -1,5 +1,15 @@
 name: dbbackup-test
 services:
+  # Banco da central nos testes (make test e make test-integration)
+  central-db:
+    image: postgres:17
+    environment: {POSTGRES_PASSWORD: secret}
+    ports: ["127.0.0.1:5440:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
   # MinIO no longer publishes public images on Docker Hub/quay; bitnamilegacy keeps a pinned copy (includes mc).
   minio:
     image: bitnamilegacy/minio:2025.7.23-debian-12-r5

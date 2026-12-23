@@ -1,15 +1,15 @@
-// Package store is the central server's SQLite persistence layer.
+// Package store is the central server's PostgreSQL persistence layer.
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
-	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // pure Go driver, registers "sqlite"
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" database/sql driver
 )
 
 var (
@@ -29,63 +29,92 @@ const (
 	StatusExpired = "expired"
 )
 
-// Store wraps the SQLite database.
+// Store wraps the PostgreSQL database.
 type Store struct {
 	db *sql.DB
 }
 
-// Open opens (creating if needed) the database at path and applies migrations.
-func Open(path string) (*Store, error) {
-	q := url.Values{}
-	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Add("_pragma", "foreign_keys(1)")
-	u := url.URL{Scheme: "file", Opaque: strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(path), RawQuery: q.Encode()}
-	dsn := u.String()
-	db, err := sql.Open("sqlite", dsn)
+// Open connects to the PostgreSQL database at dsn (a postgres:// URL or a
+// key=value string), waiting up to 60s for it to accept connections, and
+// applies migrations.
+func Open(dsn string) (*Store, error) {
+	return OpenContext(context.Background(), dsn, 60*time.Second)
+}
+
+// OpenContext is Open with an explicit context and connection wait.
+func OpenContext(ctx context.Context, dsn string, wait time.Duration) (*Store, error) {
+	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, err
 	}
-	// A single connection serializes all access, which keeps claims atomic.
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+	if err := ping(ctx, db, wait); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: conectar: %w", err)
+	}
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
+	if err := s.migrate(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: migrate: %w", err)
 	}
 	return s, nil
 }
 
+// ping retries until the database answers or wait elapses (the database
+// container may start after the central).
+func ping(ctx context.Context, db *sql.DB, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := db.PingContext(pctx)
+		cancel()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // Close closes the database.
 func (s *Store) Close() error { return s.db.Close() }
 
+// migrationLock is the advisory lock key that serializes migrations between
+// central instances starting at the same time.
+const migrationLock = 0x6462_6261_636b // "dbback"
+
 var migrations = []string{`
 CREATE TABLE agents (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL,
-  token_hash BLOB NOT NULL UNIQUE,
-  last_seen INTEGER,
+  id BIGSERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  token_hash BYTEA NOT NULL UNIQUE,
+  last_seen BIGINT,
   version TEXT NOT NULL DEFAULT '',
   inventory TEXT NOT NULL DEFAULT '[]',
-  revoked INTEGER NOT NULL DEFAULT 0
+  revoked BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE TABLE targets (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  id BIGSERIAL PRIMARY KEY,
+  agent_id BIGINT NOT NULL REFERENCES agents(id),
   connection TEXT NOT NULL,
   database TEXT NOT NULL,
   db_type TEXT NOT NULL DEFAULT '',
-  enabled INTEGER NOT NULL DEFAULT 0,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
   cron TEXT NOT NULL DEFAULT '0 2 * * *',
   folder_tpl TEXT NOT NULL DEFAULT '',
   retention INTEGER NOT NULL DEFAULT 7,
-  missing INTEGER NOT NULL DEFAULT 0,
+  missing BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE (agent_id, connection, database)
 );
 CREATE TABLE jobs (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  agent_id INTEGER NOT NULL REFERENCES agents(id),
-  target_id INTEGER REFERENCES targets(id),
+  id BIGSERIAL PRIMARY KEY,
+  agent_id BIGINT NOT NULL REFERENCES agents(id),
+  target_id BIGINT REFERENCES targets(id),
   kind TEXT NOT NULL,
   connection TEXT NOT NULL,
   database TEXT NOT NULL,
@@ -93,52 +122,63 @@ CREATE TABLE jobs (
   meta TEXT NOT NULL DEFAULT 'null',
   status TEXT NOT NULL DEFAULT 'pending',
   trigger TEXT NOT NULL DEFAULT 'manual',
-  created_at INTEGER NOT NULL,
-  started_at INTEGER,
-  finished_at INTEGER,
-  last_activity INTEGER,
-  size_bytes INTEGER NOT NULL DEFAULT 0,
+  created_at BIGINT NOT NULL,
+  started_at BIGINT,
+  finished_at BIGINT,
+  last_activity BIGINT,
+  size_bytes BIGINT NOT NULL DEFAULT 0,
   sha256 TEXT NOT NULL DEFAULT '',
   log TEXT NOT NULL DEFAULT '',
   error TEXT NOT NULL DEFAULT '',
-  deleted_at INTEGER
+  deleted_at BIGINT,
+  acked BOOLEAN NOT NULL DEFAULT FALSE
 );
 CREATE INDEX jobs_claim ON jobs (agent_id, status, id);
 CREATE INDEX jobs_created ON jobs (created_at);
 CREATE INDEX jobs_target ON jobs (target_id, status);
-`, `
-ALTER TABLE jobs ADD COLUMN acked INTEGER NOT NULL DEFAULT 0;
-`, `
-CREATE UNIQUE INDEX agents_name_unique ON agents (name);
 `}
 
-func (s *Store) migrate() error {
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
-		return err
-	}
-	var cur int
-	err := s.db.QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_version`).Scan(&cur)
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLock); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
+		return err
+	}
+	var cur int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version),0) FROM schema_version`).Scan(&cur); err != nil {
+		return err
+	}
+	if cur > len(migrations) {
+		return fmt.Errorf("versão do esquema %d é mais nova que esta central (%d)", cur, len(migrations))
+	}
 	for i := cur; i < len(migrations); i++ {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, migrations[i]); err != nil {
+			return fmt.Errorf("migração %d: %w", i+1, err)
 		}
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if _, err := tx.Exec(`INSERT INTO schema_version (version) VALUES (?)`, i+1); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_version (version) VALUES ($1)`, i+1); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
+}
+
+// lockAgent serializes, within tx, the job state changes of one agent (claims
+// must see each other's running jobs).
+func lockAgent(tx *sql.Tx, agentID int64) error {
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1, $2)`, int32(1), int32(agentID))
+	return err
+}
+
+// isUniqueViolation reports whether err is a unique violation of constraint.
+func isUniqueViolation(err error, constraint string) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505" && pe.ConstraintName == constraint
 }
 
 func ms(t time.Time) int64 { return t.UTC().UnixMilli() }
@@ -156,18 +196,4 @@ func fromMs(n sql.NullInt64) *time.Time {
 	}
 	t := time.UnixMilli(n.Int64).UTC()
 	return &t
-}
-
-func b2i(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-// BackupTo writes a consistent copy of the database to path (which must not
-// exist) using VACUUM INTO.
-func (s *Store) BackupTo(path string) error {
-	_, err := s.db.Exec(`VACUUM INTO ?`, path)
-	return err
 }

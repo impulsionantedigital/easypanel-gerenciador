@@ -21,16 +21,14 @@ const targetCols = `id, agent_id, connection, database, db_type, enabled, cron, 
 
 func scanTarget(r scanner) (Target, error) {
 	var t Target
-	var en, miss int
 	var typ string
-	if err := r.Scan(&t.ID, &t.AgentID, &t.Connection, &t.Database, &typ, &en, &t.Cron, &t.FolderTpl, &t.Retention, &miss); err != nil {
+	if err := r.Scan(&t.ID, &t.AgentID, &t.Connection, &t.Database, &typ, &t.Enabled, &t.Cron, &t.FolderTpl, &t.Retention, &t.Missing); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Target{}, ErrNotFound
 		}
 		return Target{}, err
 	}
 	t.DBType = protocol.DBType(typ)
-	t.Enabled, t.Missing = en != 0, miss != 0
 	return t, nil
 }
 
@@ -54,14 +52,14 @@ func (s *Store) SyncTargets(agentID int64, inv []protocol.Connection) error {
 		}
 		for _, d := range c.Databases {
 			present[[2]string{c.Name, d}] = true
-			if _, err := tx.Exec(`INSERT INTO targets (agent_id, connection, database, db_type) VALUES (?,?,?,?)
-				ON CONFLICT (agent_id, connection, database) DO UPDATE SET missing = 0, db_type = excluded.db_type`,
+			if _, err := tx.Exec(`INSERT INTO targets (agent_id, connection, database, db_type) VALUES ($1,$2,$3,$4)
+				ON CONFLICT (agent_id, connection, database) DO UPDATE SET missing = FALSE, db_type = excluded.db_type`,
 				agentID, c.Name, d, string(c.Type)); err != nil {
 				return err
 			}
 		}
 	}
-	rows, err := tx.Query(`SELECT id, connection, database FROM targets WHERE agent_id = ?`, agentID)
+	rows, err := tx.Query(`SELECT id, connection, database FROM targets WHERE agent_id = $1`, agentID)
 	if err != nil {
 		return err
 	}
@@ -83,7 +81,7 @@ func (s *Store) SyncTargets(agentID int64, inv []protocol.Connection) error {
 	}
 	rows.Close()
 	for _, id := range gone {
-		if _, err := tx.Exec(`UPDATE targets SET missing = 1 WHERE id = ?`, id); err != nil {
+		if _, err := tx.Exec(`UPDATE targets SET missing = TRUE WHERE id = $1`, id); err != nil {
 			return err
 		}
 	}
@@ -108,12 +106,12 @@ func (s *Store) ListTargets() ([]Target, error) {
 }
 
 func (s *Store) GetTarget(id int64) (Target, error) {
-	return scanTarget(s.db.QueryRow(`SELECT `+targetCols+` FROM targets WHERE id = ?`, id))
+	return scanTarget(s.db.QueryRow(`SELECT `+targetCols+` FROM targets WHERE id = $1`, id))
 }
 
 // UpdateTarget updates the user-editable fields (enabled, cron, folder, retention).
 func (s *Store) UpdateTarget(t Target) error {
-	res, err := s.db.Exec(`UPDATE targets SET enabled = ?, cron = ?, folder_tpl = ?, retention = ? WHERE id = ?`,
-		b2i(t.Enabled), t.Cron, t.FolderTpl, t.Retention, t.ID)
+	res, err := s.db.Exec(`UPDATE targets SET enabled = $1, cron = $2, folder_tpl = $3, retention = $4 WHERE id = $5`,
+		t.Enabled, t.Cron, t.FolderTpl, t.Retention, t.ID)
 	return affectedOrNotFound(res, err)
 }
