@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -519,6 +520,55 @@ func TestRevokeFailsPendingAndBlocksClaim(t *testing.T) {
 	s.CreateJob(Job{AgentID: a.ID, Kind: protocol.JobBackup, Connection: "c", Database: "d", CreatedAt: t0})
 	if c, err := s.ClaimNextJob(a.ID, t0); err != nil || c != nil {
 		t.Fatalf("%v %v", c, err)
+	}
+}
+
+// A claim racing a revocation or an expiry must never hand out (and flip back
+// to running) a job that the other transaction already finished.
+func TestClaimRacesRevokeAndExpire(t *testing.T) {
+	s := newStore(t)
+	for i := range 150 {
+		for _, mode := range []string{"revoke", "expire"} {
+			a, err := s.CreateAgent(fmt.Sprintf("race-%s-%d", mode, i), []byte(fmt.Sprintf("h-%s-%d", mode, i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := mkJob(t, s, a.ID, "c", t0.Add(-2*time.Hour))
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var claimed *Job
+			var claimErr, otherErr error
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				claimed, claimErr = s.ClaimNextJob(a.ID, t0)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				if mode == "revoke" {
+					otherErr = s.RevokeAgentAt(a.ID, t0)
+				} else {
+					_, otherErr = s.ExpirePending(t0.Add(-time.Hour), t0.Add(-3*time.Minute), t0)
+				}
+			}()
+			close(start)
+			wg.Wait()
+			if claimErr != nil || otherErr != nil {
+				t.Fatal(claimErr, otherErr)
+			}
+			g, err := s.GetJob(j.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.Status == StatusRunning && (g.FinishedAt != nil || g.Error != "") {
+				t.Fatalf("%s #%d: finished job flipped back to running: %+v", mode, i, g)
+			}
+			if claimed != nil && g.Status != StatusRunning {
+				t.Fatalf("%s #%d: claim returned a job that ended %s", mode, i, g.Status)
+			}
+		}
 	}
 }
 

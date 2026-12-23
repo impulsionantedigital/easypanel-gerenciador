@@ -139,9 +139,21 @@ func (s *Store) ClaimNextJob(agentID int64, now time.Time) (*Job, error) {
 	if err := lockAgent(tx, agentID); err != nil {
 		return nil, err
 	}
+	// FOR SHARE conflicts with RevokeAgentAt's row update: a revocation either
+	// commits first (seen here) or waits until this claim commits.
+	var revoked bool
+	if err := tx.QueryRow(`SELECT revoked FROM agents WHERE id = $1 FOR SHARE`, agentID).Scan(&revoked); errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if revoked {
+		return nil, nil
+	}
+	// The outer status check is re-evaluated on the latest row version, so a
+	// job expired or failed concurrently is not flipped back to running.
 	row := tx.QueryRow(`UPDATE jobs SET status = 'running', started_at = $1, last_activity = $1
-		WHERE id = (SELECT p.id FROM jobs p WHERE p.agent_id = $2 AND p.status = 'pending'
-			AND EXISTS (SELECT 1 FROM agents a WHERE a.id = p.agent_id AND NOT a.revoked)
+		WHERE status = 'pending' AND id = (SELECT p.id FROM jobs p WHERE p.agent_id = $2 AND p.status = 'pending'
 			AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.agent_id = p.agent_id AND r.connection = p.connection AND r.status = 'running')
 			ORDER BY p.created_at, p.id LIMIT 1)
 		RETURNING `+jobCols, ms(now), agentID)
